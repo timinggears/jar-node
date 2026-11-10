@@ -94,18 +94,21 @@ export default function PhysicalJarViewer({
   const [vectorProjectionMode, setVectorProjectionMode] = useState<boolean>(false);
 
   // DATA-DRIVEN REAL-TIME PHYSICAL ORIENTATION SOLVER STATE
-  // Enabled by default so that moving the physical jar on the bench or in software immediately senses and responds!
+  // Enabled with rock-solid stabilization to prevent phantom spinning or rotational runaway
   const [dataRegistrationActive, setDataRegistrationActive] = useState<boolean>(true);
+  const [stabilizerMode, setStabilizerMode] = useState<'rock_solid' | 'damped' | 'dynamic'>('rock_solid');
+  const [radarBeamMode, setRadarBeamMode] = useState<'calm' | 'off'>('calm');
   const [dataTareOffset, setDataTareOffset] = useState<number>(0);
-  const currentEstimatedHeadingRef = useRef<number>(0);
-  const smoothedHeadingRef = useRef<number>(0);
+  const currentEstimatedHeadingRef = useRef<number>(jarHeading);
+  const smoothedHeadingRef = useRef<number>(jarHeading);
+  const anchorHeadingRef = useRef<number>(jarHeading);
   const lastSolvedAngleRef = useRef<number>(0);
   const vBaselineRef = useRef<number | null>(null);
   const motionEnvelopeRef = useRef<number>(0);
   const stableHoldCountRef = useRef<number>(0);
   const [isMotionSensed, setIsMotionSensed] = useState<boolean>(false);
   const [motionIntensity, setMotionIntensity] = useState<number>(0); // 0 to 1
-  const [motionSensitivity, setMotionSensitivity] = useState<'ultra' | 'balanced' | 'steady'>('balanced');
+  const [motionSensitivity, setMotionSensitivity] = useState<'ultra' | 'balanced' | 'steady'>('steady');
   const lastMotionTimeRef = useRef<number>(0);
   const [dataSolverMetrics, setDataSolverMetrics] = useState({
     thetaPca: 0,
@@ -200,6 +203,7 @@ export default function PhysicalJarViewer({
 
   const handleRotateJar = (newAngle: number) => {
     const normalized = ((Math.round(newAngle) % 360) + 360) % 360;
+    anchorHeadingRef.current = normalized;
     currentEstimatedHeadingRef.current = normalized;
     smoothedHeadingRef.current = normalized;
     setJarHeading(normalized);
@@ -225,6 +229,7 @@ export default function PhysicalJarViewer({
   const handleTareToNorth = () => {
     const currentRaw = lastSolvedAngleRef.current;
     setDataTareOffset(currentRaw);
+    anchorHeadingRef.current = 0;
     currentEstimatedHeadingRef.current = 0;
     smoothedHeadingRef.current = 0;
     setJarHeading(0);
@@ -261,6 +266,7 @@ export default function PhysicalJarViewer({
 
       setTrueNorthHeading(roundedRaw);
       setJarHeading(adjusted);
+      anchorHeadingRef.current = adjusted;
       currentEstimatedHeadingRef.current = adjusted;
       if (socket) {
         socket.emit('hardware:jar_rotation', {
@@ -288,6 +294,7 @@ export default function PhysicalJarViewer({
         const val = ((Math.round(data.jarHeading) % 360) + 360) % 360;
         if (val !== jarHeadingRef.current) {
           setJarHeading(val);
+          anchorHeadingRef.current = val;
           currentEstimatedHeadingRef.current = val;
           smoothedHeadingRef.current = val;
           setIsMotionSensed(true);
@@ -463,6 +470,8 @@ export default function PhysicalJarViewer({
     radarYawOffset,
     radarShimmerGain,
     isAutoOrbit,
+    radarBeamMode,
+    stabilizerMode,
     isMotionSensed,
     motionIntensity
   });
@@ -486,6 +495,8 @@ export default function PhysicalJarViewer({
     radarYawOffset,
     radarShimmerGain,
     isAutoOrbit,
+    radarBeamMode,
+    stabilizerMode,
     isMotionSensed,
     motionIntensity
   };
@@ -570,74 +581,96 @@ export default function PhysicalJarViewer({
     // When the physical jar is moved on the bench, dielectric liquid shifts and vibration induces:
     // 1. Transient voltage derivative |dV|
     // 2. Deviation from long-term baseline |vNodal - baseline|
-    // 3. Jitter surge above quiescent ADC floor (~0.012V)
-    // 4. Spread in local standard deviation stdV
+    // ADC noise floor sits at ~0.015-0.025V; true physical movements exceed these resting noise floors.
     const absDV = Math.abs(dV);
     const vDev = Math.abs(latestV - vBaselineRef.current);
-    const excessJitter = Math.max(0, jitterVal - 0.012);
-    const rawDisturbance = (absDV * 35.0) + (vDev * 18.0) + (excessJitter * 45.0) + (stdV > 0.025 ? (stdV - 0.025) * 22.0 : 0);
+    
+    // Stabilized thresholds tuned to isolate physical bench movements from quiescent electronic noise
+    const dV_thresh = motionSensitivity === 'ultra' ? 0.020 : motionSensitivity === 'steady' ? 0.050 : 0.034;
+    const vDev_thresh = motionSensitivity === 'ultra' ? 0.030 : motionSensitivity === 'steady' ? 0.075 : 0.048;
+    const excessDV = Math.max(0, absDV - dV_thresh);
+    const excessDev = Math.max(0, vDev - vDev_thresh);
+    const rawDisturbance = (excessDV * 24.0) + (excessDev * 16.0);
 
     // Fast-attack, smooth-decay leaky integrator envelope
     if (rawDisturbance > motionEnvelopeRef.current) {
       motionEnvelopeRef.current = motionEnvelopeRef.current * 0.35 + rawDisturbance * 0.65;
     } else {
-      motionEnvelopeRef.current = motionEnvelopeRef.current * 0.90 + rawDisturbance * 0.10;
+      motionEnvelopeRef.current = motionEnvelopeRef.current * 0.82 + rawDisturbance * 0.18;
     }
 
-    // Motion sensitivity thresholds:
-    // 'ultra': 0.06 - sensitive to lightest bench tap or subtle tilt
-    // 'balanced': 0.12 - responsive to real physical move, ignores baseline noise
-    // 'steady': 0.22 - requires distinct deliberate movement
-    const triggerThreshold = motionSensitivity === 'ultra' ? 0.06 : motionSensitivity === 'steady' ? 0.22 : 0.12;
+    const triggerThreshold = motionSensitivity === 'ultra' ? 0.08 : motionSensitivity === 'steady' ? 0.22 : 0.13;
     const isCurrentlyDisturbed = motionEnvelopeRef.current >= triggerThreshold;
-
-    // Smooth composite physical angle (strictly decoupled from the 28Hz electronic phase oscillation)
-    // For a square jar with 4-fold symmetry:
-    // Base orientation is anchored to the closest quadrant (0°, 90°, 180°, 270°) + D4 phase offset
-    const currentQuad = Math.round(smoothedHeadingRef.current / 90) * 90;
-    const rawDataAngle = ((currentQuad + theta4Deg - 45 + (thetaPcaDeg > 90 ? 90 : 0) - dataTareOffset) % 360 + 360) % 360;
-    lastSolvedAngleRef.current = rawDataAngle;
 
     const newPca = Math.round(thetaPcaDeg);
     const newT4 = Math.round(theta4Deg);
-    const newRaw = Math.round(rawDataAngle);
-
     const newInst = Math.round(motionEnvelopeRef.current * 100);
-    if (now - lastMetricsUpdateTimeRef.current > 250) {
-      lastMetricsUpdateTimeRef.current = now;
-      setDataSolverMetrics(prev => {
-        if (
-          Math.abs(prev.thetaPca - newPca) < 2 &&
-          Math.abs(prev.theta4 - newT4) < 2 &&
-          Math.abs(prev.rawAngle - newRaw) < 2 &&
-          Math.abs(prev.thetaInst - newInst) < 4 &&
-          prev.active === true
-        ) {
-          return prev;
-        }
-        return {
+
+    // MODE 1: ROCK-SOLID (DEFAULT)
+    // 100% frozen bench orientation: user sets azimuth via slider/dial/tare, and telemetry stays anchored.
+    // Zero phantom rotation, zero spin, zero drift.
+    if (stabilizerMode === 'rock_solid') {
+      if (now - lastMetricsUpdateTimeRef.current > 250) {
+        lastMetricsUpdateTimeRef.current = now;
+        setDataSolverMetrics({
           thetaPca: newPca,
           theta4: newT4,
           thetaInst: newInst,
-          rawAngle: newRaw,
+          rawAngle: anchorHeadingRef.current,
           active: true
-        };
+        });
+      }
+
+      if (isCurrentlyDisturbed) {
+        lastMotionTimeRef.current = now;
+        setIsMotionSensed(true);
+        setMotionIntensity(Math.min(1.0, Math.max(0.15, motionEnvelopeRef.current / (triggerThreshold * 2.0))));
+      } else {
+        if (now - lastMotionTimeRef.current > 700) {
+          setIsMotionSensed(false);
+          setMotionIntensity(0);
+        }
+      }
+      // Absolute anchor hold:
+      smoothedHeadingRef.current = anchorHeadingRef.current;
+      currentEstimatedHeadingRef.current = anchorHeadingRef.current;
+      return;
+    }
+
+    // MODE 2 & 3: DAMPED / DYNAMIC
+    // Bound deviation around anchorHeadingRef to prevent positive-feedback quadrant runaway (spinning):
+    const d4Offset = (theta4Deg - 45); // [-45, +45]
+    const boundedDeviation = Math.max(-14, Math.min(14, d4Offset * 0.30));
+    const targetAngle = ((anchorHeadingRef.current + boundedDeviation - dataTareOffset) % 360 + 360) % 360;
+    lastSolvedAngleRef.current = targetAngle;
+
+    if (now - lastMetricsUpdateTimeRef.current > 250) {
+      lastMetricsUpdateTimeRef.current = now;
+      setDataSolverMetrics({
+        thetaPca: newPca,
+        theta4: newT4,
+        thetaInst: newInst,
+        rawAngle: Math.round(targetAngle),
+        active: true
       });
     }
 
     if (isCurrentlyDisturbed) {
       lastMotionTimeRef.current = now;
-      setIsMotionSensed(prev => (prev ? prev : true));
+      setIsMotionSensed(true);
       stableHoldCountRef.current = 0;
 
       const normIntensity = Math.min(1.0, Math.max(0.20, motionEnvelopeRef.current / (triggerThreshold * 2.5)));
       setMotionIntensity(prev => (Math.abs(prev - normIntensity) < 0.04 ? prev : normIntensity));
 
-      // When physical jar moves, converge smoothly towards physical target angle
-      let diff = ((rawDataAngle - smoothedHeadingRef.current + 540) % 360) - 180;
+      let diff = ((targetAngle - smoothedHeadingRef.current + 540) % 360) - 180;
       
-      // Dynamic convergence rate: responsive when moving fast, calm when gentle
-      const smoothAlpha = Math.min(0.28, 0.08 + normIntensity * 0.20);
+      // Deadband: Filter out micro-jitter under 2.5° to keep bench telemetry grounded
+      if (Math.abs(diff) < 2.5) {
+        diff = 0;
+      }
+
+      const smoothAlpha = stabilizerMode === 'damped' ? 0.04 : Math.min(0.18, 0.06 + normIntensity * 0.12);
       const newHeading = ((smoothedHeadingRef.current + diff * smoothAlpha) % 360 + 360) % 360;
       smoothedHeadingRef.current = newHeading;
       currentEstimatedHeadingRef.current = newHeading;
@@ -645,7 +678,7 @@ export default function PhysicalJarViewer({
 
       if (Math.abs(rounded - jarHeadingRef.current) >= 1) {
         setJarHeading(rounded);
-        if (socket && now - lastSocketEmitTimeRef.current > 150) {
+        if (socket && now - lastSocketEmitTimeRef.current > 250) {
           lastSocketEmitTimeRef.current = now;
           socket.emit('hardware:jar_rotation', {
             jarHeading: rounded,
@@ -662,15 +695,26 @@ export default function PhysicalJarViewer({
         }
       }
     } else {
-      // Jar is sitting still on the bench:
-      // LOCK HEADING ROCK-SOLID - absolutely zero phantom jitter or drift!
+      // Smoothly relax back to anchored heading with zero drift
+      const diffToAnchor = ((anchorHeadingRef.current - smoothedHeadingRef.current + 540) % 360) - 180;
+      if (Math.abs(diffToAnchor) > 0.4) {
+        const returnAlpha = 0.08;
+        const settled = ((smoothedHeadingRef.current + diffToAnchor * returnAlpha) % 360 + 360) % 360;
+        smoothedHeadingRef.current = settled;
+        currentEstimatedHeadingRef.current = settled;
+        const roundedSettled = Math.round(settled);
+        if (roundedSettled !== jarHeadingRef.current) {
+          setJarHeading(roundedSettled);
+        }
+      } else {
+        smoothedHeadingRef.current = anchorHeadingRef.current;
+        currentEstimatedHeadingRef.current = anchorHeadingRef.current;
+      }
+
       stableHoldCountRef.current += 1;
-      if (now - lastMotionTimeRef.current > 1100) {
-        setIsMotionSensed(prev => (prev ? false : prev));
-        setMotionIntensity(prev => {
-          if (prev <= 0.02) return 0;
-          return prev * 0.85 <= 0.02 ? 0 : prev * 0.85;
-        });
+      if (now - lastMotionTimeRef.current > 700) {
+        setIsMotionSensed(false);
+        setMotionIntensity(0);
       }
     }
   }, [vNodal, jitterVal, dataRegistrationActive, dataTareOffset, motionSensitivity, socket]);
@@ -1413,13 +1457,18 @@ export default function PhysicalJarViewer({
           radarPitch: curPitch,
           radarYawOffset: curYawOffset,
           radarShimmerGain: curGain,
-          isAutoOrbit: curAutoOrbit
+          isAutoOrbit: curAutoOrbit,
+          radarBeamMode: curBeamMode
         } = latestParamsRef.current;
 
-        // Advance radar sweep beam and subtle 3D rotational perspective
-        sweepAngle = (sweepAngle + 0.055) % (Math.PI * 2);
+        // Advance radar sweep beam calmly (or hold stationary if frozen)
+        if (curBeamMode === 'calm') {
+          sweepAngle = (sweepAngle + 0.012) % (Math.PI * 2);
+        } else {
+          sweepAngle = 0;
+        }
         if (curAutoOrbit) {
-          orbitAngle = (orbitAngle + 0.006) % (Math.PI * 2);
+          orbitAngle = (orbitAngle + 0.0015) % (Math.PI * 2);
         }
 
         // Camera projection matrix angles
@@ -2131,7 +2180,7 @@ export default function PhysicalJarViewer({
                 : 'bg-black/60 text-zinc-400 hover:text-white border border-white/10'
             }`}
           >
-            <Radar size={12} className={viewMode === 'radar3d' ? 'animate-spin' : ''} />
+            <Radar size={12} className={viewMode === 'radar3d' ? 'text-black' : ''} />
             <span>3D MICRO-RADAR (SHIMMER MAP)</span>
           </button>
 
@@ -2235,6 +2284,18 @@ export default function PhysicalJarViewer({
             >
               ORBIT: {isAutoOrbit ? 'AUTO' : 'MANUAL'}
             </button>
+
+            <button
+              onClick={() => setRadarBeamMode(prev => prev === 'calm' ? 'off' : 'calm')}
+              className={`px-1.5 py-0.5 rounded font-bold border transition-all cursor-pointer ${
+                radarBeamMode === 'calm'
+                  ? 'bg-cyan-500/20 text-cyan-300 border-cyan-400/40'
+                  : 'bg-zinc-900 text-zinc-500 border-white/10'
+              }`}
+              title="Toggle radar 3D sweeping beam"
+            >
+              BEAM: {radarBeamMode === 'calm' ? 'CALM (7 RPM)' : 'FROZEN'}
+            </button>
           </div>
         )}
 
@@ -2290,7 +2351,7 @@ export default function PhysicalJarViewer({
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2">
           <div className="flex items-center gap-2">
             <div className="p-1.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 flex items-center justify-center">
-              <Compass size={16} className={isDeviceCompassActive ? "animate-spin" : ""} />
+              <Compass size={16} className={isDeviceCompassActive ? "text-emerald-300" : ""} />
             </div>
             <div>
               <div className="flex items-center gap-2">
@@ -2415,7 +2476,7 @@ export default function PhysicalJarViewer({
               <div className="flex items-center gap-1.5">
                 {isMotionSensed ? (
                   <span className="text-amber-400 font-bold text-[7.5px] uppercase animate-pulse flex items-center gap-1">
-                    <Activity size={9} className="animate-spin text-amber-400" />
+                    <Activity size={9} className="text-amber-400" />
                     ⚡ SENSING MOTION
                   </span>
                 ) : (
@@ -2461,6 +2522,26 @@ export default function PhysicalJarViewer({
                   className={`h-full transition-all duration-150 ${isMotionSensed ? 'bg-gradient-to-r from-emerald-500 via-amber-400 to-cyan-400 shadow-[0_0_8px_rgba(245,158,11,0.5)]' : 'bg-emerald-500/40'}`} 
                   style={{ width: `${Math.max(4, Math.round(motionIntensity * 100))}%` }} 
                 />
+              </div>
+            </div>
+
+            {/* Telemetry Stabilizer Mode Presets */}
+            <div className="flex items-center justify-between text-[7.5px] pt-0.5 text-zinc-400">
+              <span className="text-[7px]">STABILIZER:</span>
+              <div className="flex gap-1">
+                {(['rock_solid', 'damped', 'dynamic'] as const).map(mode => (
+                  <button
+                    key={mode}
+                    onClick={() => setStabilizerMode(mode)}
+                    className={`px-1.5 py-0.5 rounded text-[7px] font-mono font-bold uppercase transition-all cursor-pointer ${
+                      stabilizerMode === mode
+                        ? 'bg-emerald-500/30 text-emerald-200 border border-emerald-400/50 shadow-[0_0_8px_rgba(16,185,129,0.3)]'
+                        : 'bg-zinc-900 text-zinc-500 border border-white/5 hover:text-zinc-300'
+                    }`}
+                  >
+                    {mode === 'rock_solid' ? 'ROCK-SOLID (NO SPIN)' : mode === 'damped' ? 'DAMPED' : 'FREE TRACK'}
+                  </button>
+                ))}
               </div>
             </div>
 
@@ -2682,7 +2763,7 @@ export default function PhysicalJarViewer({
         {/* Floating Real-time Drag Indicator Pill */}
         {isDraggingJar && (
           <div className="absolute top-4 left-1/2 -translate-x-1/2 z-30 bg-black/90 border border-cyan-400 px-3.5 py-1.5 rounded-full text-[10px] font-mono text-cyan-300 font-black shadow-[0_0_20px_rgba(6,182,212,0.6)] flex items-center gap-2 pointer-events-none animate-pulse">
-            <RotateCcw size={13} className="animate-spin text-cyan-400" />
+            <RotateCcw size={13} className="text-cyan-400" />
             <span>ORIENTING PHYSICAL JAR: {jarHeading}°</span>
             <span className="text-zinc-500">|</span>
             <span className="text-emerald-400">D4 WALL DELTA: {jarHeading % 90}°</span>
@@ -2692,7 +2773,7 @@ export default function PhysicalJarViewer({
         {/* Floating Real-time Motion Sensing Indicator Pill */}
         {isMotionSensed && !isDraggingJar && (
           <div className="absolute top-4 left-1/2 -translate-x-1/2 z-30 bg-black/90 border border-amber-400/90 px-3.5 py-1.5 rounded-full text-[10px] font-mono text-amber-300 font-black shadow-[0_0_20px_rgba(245,158,11,0.6)] flex items-center gap-2 pointer-events-none animate-pulse">
-            <Activity size={13} className="animate-spin text-amber-400" />
+            <Activity size={13} className="text-amber-400" />
             <span>SENSING PHYSICAL JAR MOTION: {jarHeading}°</span>
             <span className="text-zinc-500">|</span>
             <span className="text-cyan-300">COUPLING M: {mutualCouplingFactor}</span>

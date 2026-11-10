@@ -519,7 +519,7 @@ export default function TheWorldGlobe({
       <div className="flex flex-wrap items-center justify-between p-2.5 bg-black/60 border-b border-emerald-500/20 text-[9px] gap-2 shrink-0">
         <div className="flex items-center gap-2">
           <div className="p-1.5 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-emerald-400 flex items-center justify-center">
-            <Globe size={16} className={isMotionSensed ? 'animate-spin' : ''} />
+            <Globe size={16} className={isMotionSensed ? 'text-amber-400' : 'text-emerald-400'} />
           </div>
           <div>
             <div className="flex items-center gap-2">
@@ -556,7 +556,7 @@ export default function TheWorldGlobe({
             }`}
             title="When active, turning your physical square jar on the desk directly spins planet Earth!"
           >
-            <Compass size={11} className={isJarSyncLocked ? 'text-emerald-400 animate-spin' : ''} />
+            <Compass size={11} className={isJarSyncLocked ? 'text-emerald-400' : 'text-zinc-500'} />
             <span>{isJarSyncLocked ? 'SYNC JAR HEADING [ON]' : 'SYNC JAR [OFF]'}</span>
           </button>
 
@@ -628,7 +628,7 @@ export default function TheWorldGlobe({
         {/* Live Motion Activity Pill */}
         {isMotionSensed && (
           <div className="absolute top-3 right-3 z-10 bg-amber-500/20 border border-amber-400 px-3 py-1.5 rounded-full flex items-center gap-1.5 text-[8.5px] font-bold text-amber-300 shadow-[0_0_15px_rgba(245,158,11,0.5)] animate-pulse pointer-events-none">
-            <Activity size={12} className="animate-spin text-amber-400" />
+            <Activity size={12} className="text-amber-400" />
             <span>PLANETARY CRUST DISTURBANCE: {Math.round(motionIntensity * 100)}%</span>
           </div>
         )}

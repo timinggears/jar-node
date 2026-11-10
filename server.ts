@@ -1071,10 +1071,15 @@ Use UPPERCASE exclusively. Do not comment. Just output the cryptic phrase. Examp
 
     socket.on('hardware:jar_rotation', (data: { jarHeading?: number, coilHeading?: number, isCoupled?: boolean, source?: string }) => {
       const heading = typeof data?.jarHeading === 'number' ? ((Math.round(data.jarHeading) % 360) + 360) % 360 : 0;
+      const isChanged = Math.abs(heading - (systemState.jarHeading || 0)) >= 1;
       systemState.jarHeading = heading;
-      systemState.lastJarMotionTime = Date.now();
-      systemState.jarMotionActive = true;
-      systemState.jarMotionIntensity = 0.85;
+
+      // Only trigger high-intensity motion transient for manual user drags/nudges or hardware serial, NOT steady solver tracking
+      if (isChanged && data?.source !== 'data_solver') {
+        systemState.lastJarMotionTime = Date.now();
+        systemState.jarMotionActive = true;
+        systemState.jarMotionIntensity = 0.55;
+      }
 
       if (hardwarePort && hardwarePort.isOpen) {
         hardwarePort.write(`JAR_ROT:${heading.toFixed(1)}|COIL_ROT:0.0\n`);
@@ -1083,9 +1088,11 @@ Use UPPERCASE exclusively. Do not comment. Just output the cryptic phrase. Examp
     });
 
     socket.on('hardware:jar_motion', (data: { intensity?: number, dV?: number, dTheta?: number, source?: string }) => {
-      systemState.lastJarMotionTime = Date.now();
-      systemState.jarMotionActive = true;
-      systemState.jarMotionIntensity = Math.min(1.0, Math.max(0.1, Number(data?.intensity) || 0.7));
+      if (data?.source !== 'data_solver' || (Number(data?.intensity) || 0) > 0.4) {
+        systemState.lastJarMotionTime = Date.now();
+        systemState.jarMotionActive = true;
+        systemState.jarMotionIntensity = Math.min(1.0, Math.max(0.1, Number(data?.intensity) || 0.4));
+      }
       socket.broadcast.emit('hardware:jar_motion', data);
     });
 
