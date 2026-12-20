@@ -85,6 +85,61 @@ def get_substrate_noise():
     noise_flux = (math.sin(time.monotonic() * 12.0) * 0.1) + (random.random() * 0.08)
     return max(0.0001, min(0.9999, normalized + noise_flux + drift))
 
+def run_ringdown_test(sample_count=120, settle_ms=25):
+    """Drive coil briefly, cut PWM duty to 0, and burst-sample GP26 as fast as CircuitPython allows."""
+    saved_freq = coil.frequency
+    saved_duty = coil.duty_cycle
+    try:
+        # 1. Exciting pulse to establish steady state
+        coil.duty_cycle = max(16384, min(49152, saved_duty if saved_duty > 0 else 32768))
+        time.sleep(settle_ms / 1000.0)
+        # 2. Cut drive off immediately and burst-sample ring-down
+        coil.duty_cycle = 0
+        t0 = time.monotonic_ns()
+        pts = []
+        for _ in range(sample_count):
+            t_us = (time.monotonic_ns() - t0) // 1000
+            v = (adc.value / 65535.0) * 3.3
+            pts.append("{}:{:.4f}".format(t_us, v))
+        # Stream in one compact frame: !RD|FREQ_HZ|N|t_us:v,t_us:v,...
+        sys.stdout.write("!RD|{}|{}|{}\r\n".format(saved_freq, len(pts), ",".join(pts)))
+    except Exception as e:
+        print("ERR:RINGDOWN:{}".format(e))
+    finally:
+        try:
+            coil.frequency = saved_freq
+            coil.duty_cycle = saved_duty
+        except Exception:
+            pass
+
+def run_hysteresis_sweep(steps=9, dwell_ms=15):
+    """Sweep PWM duty cycle up (10% -> 90%) then down (90% -> 10%) to check for real hysteresis."""
+    saved_freq = coil.frequency
+    saved_duty = coil.duty_cycle
+    try:
+        up_pts = []
+        down_pts = []
+        duties = [int(10 + i * (80 / max(1, steps - 1))) for i in range(steps)]
+        for pct in duties:
+            coil.duty_cycle = int((pct / 100.0) * 65535)
+            time.sleep(dwell_ms / 1000.0)
+            avg_v = sum((adc.value / 65535.0) * 3.3 for _ in range(8)) / 8.0
+            up_pts.append("{}:{:.4f}".format(pct, avg_v))
+        for pct in reversed(duties):
+            coil.duty_cycle = int((pct / 100.0) * 65535)
+            time.sleep(dwell_ms / 1000.0)
+            avg_v = sum((adc.value / 65535.0) * 3.3 for _ in range(8)) / 8.0
+            down_pts.append("{}:{:.4f}".format(pct, avg_v))
+        sys.stdout.write("!HYST|{}|UP={}|DOWN={}\r\n".format(saved_freq, ",".join(up_pts), ",".join(down_pts)))
+    except Exception as e:
+        print("ERR:HYST:{}".format(e))
+    finally:
+        try:
+            coil.frequency = saved_freq
+            coil.duty_cycle = saved_duty
+        except Exception:
+            pass
+
 while True:
     t = time.monotonic()
     
@@ -128,6 +183,10 @@ while True:
             elif buffer == "RELEASE":
                 is_stuck = False
                 print("OK:RELEASED")
+            elif buffer == "RINGDOWN":
+                run_ringdown_test()
+            elif buffer == "HYST_SWEEP":
+                run_hysteresis_sweep()
             elif buffer == "SAVE":
                 save_state()
             elif buffer == "LOAD":
@@ -156,7 +215,7 @@ while True:
     intelligence_depth = (system_bias * coherence * (5.5 if is_overdrive else 1.0)) / 10.0
     
     # 3. HARMONIC DRIVE (Strict 28-105 kHz Bandwidth)
-    # Map UI bias parameter (1.0 to 400.0 GHz) to physical target sweep range 28,000 Hz to 105,000 Hz
+    # Map UI bias parameter (0.1 to 400.0) to physical coil sweep range 28,000 Hz to 105,000 Hz
     bias_norm = (system_bias - 0.1) / (400.0 - 0.1)
     target_base = 28000.0 + bias_norm * (105000.0 - 28000.0)
     
@@ -173,8 +232,9 @@ while True:
     # Safeguard strictly to structural limits (28–105 kHz)
     drive_freq = int(max(28000, min(105000, drive_freq)))
     
-    # Sync virtual representation (1 unit = 1 GHz) for reporting
-    virtual_freq = drive_freq / 1000.0
+    # Report actual physical frequency in kHz (28.0 - 105.0 kHz; NOT GHz)
+    freq_khz = drive_freq / 1000.0
+    virtual_freq = freq_khz
     
     # Stabilize physical coil duty cycle matching reservoir dynamics (40-60% active zone)
     duty_cycle = int(28000 + (noise * 10000) + (resonance_drift * 5000))
