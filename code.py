@@ -78,12 +78,9 @@ heartbeat_tick = 0
 buffer = ""
 
 def get_substrate_noise():
+    # Pure raw GP26 ADC reading (0.0 - 1.0) — no synthetic sin() or random() injection
     raw = adc.value
-    normalized = (raw / 65535.0)
-    # Induced drift based on bias
-    drift = math.sin(time.monotonic() * (system_bias / 10.0)) * 0.05
-    noise_flux = (math.sin(time.monotonic() * 12.0) * 0.1) + (random.random() * 0.08)
-    return max(0.0001, min(0.9999, normalized + noise_flux + drift))
+    return max(0.0, min(1.0, raw / 65535.0))
 
 def run_ringdown_test(sample_count=120, settle_ms=25):
     """Drive coil briefly, cut PWM duty to 0, and burst-sample GP26 as fast as CircuitPython allows."""
@@ -206,40 +203,23 @@ while True:
         avg = sum(noise_window) / 20
         var = sum((x - avg) ** 2 for x in noise_window) / 20
         coherence = max(0.01, min(1.0, 1.0 - (var * 10.0)))
-    
-    phase_accumulator += (system_bias / 100.0) * 0.1
-    resonance_drift = math.cos(phase_accumulator) * 0.25
-    
-    # Intelligence Depth (Calculated on JAR)
-    # v150: Metric is derived from Nodal stability and Resonance intensity
+
     intelligence_depth = (system_bias * coherence * (5.5 if is_overdrive else 1.0)) / 10.0
-    
-    # 3. HARMONIC DRIVE (Strict 28-105 kHz Bandwidth)
-    # Map UI bias parameter (0.1 to 400.0) to physical coil sweep range 28,000 Hz to 105,000 Hz
-    bias_norm = (system_bias - 0.1) / (400.0 - 0.1)
-    target_base = 28000.0 + bias_norm * (105000.0 - 28000.0)
-    
-    # Introduce chaotic substrate noise (up to 5 kHz flux) and resonance drift
-    drift_flux = (noise * 5000.0) + (resonance_drift * 2000.0)
-    
-    # Calculate physical frequency
-    drive_freq = target_base + drift_flux
-    
-    # If overdrive is active, accelerate the excitation toward the upper bounds (85-105 kHz)
+
+    # 3. PHYSICAL COIL DRIVE (Strict 28-105 kHz Bandwidth — no synthetic wobble)
+    # Map UI bias parameter (0.1 to 400.0) linearly to physical coil frequency 28,000 Hz to 105,000 Hz
+    bias_norm = max(0.0, min(1.0, (system_bias - 0.1) / (400.0 - 0.1)))
+    drive_freq = 28000.0 + bias_norm * (105000.0 - 28000.0)
+
+    # If overdrive is active, push into the upper 85-105 kHz band
     if is_overdrive:
         drive_freq = max(85000.0, drive_freq + 20000.0)
-        
-    # Safeguard strictly to structural limits (28–105 kHz)
+
     drive_freq = int(max(28000, min(105000, drive_freq)))
-    
-    # Report actual physical frequency in kHz (28.0 - 105.0 kHz; NOT GHz)
-    freq_khz = drive_freq / 1000.0
-    virtual_freq = freq_khz
-    
-    # Stabilize physical coil duty cycle matching reservoir dynamics (40-60% active zone)
-    duty_cycle = int(28000 + (noise * 10000) + (resonance_drift * 5000))
-    duty_cycle = max(16384, min(49152, duty_cycle))
-    
+
+    # Clean 50% duty cycle square wave (32768 / 65535) so ADC changes reflect the jar, not software wobble
+    duty_cycle = 32768
+
     try:
         if is_stuck:
             # Freeze current state
@@ -247,7 +227,6 @@ while True:
             coil.duty_cycle = stuck_duty
         else:
             if use_dual:
-                # Existing dual-tone alternation (unchanged)
                 if int(time.monotonic() / dual_switch_time) % 2 == 0:
                     coil.frequency = min(1000000, max(1000, freq_a))
                 else:
@@ -257,6 +236,9 @@ while True:
             coil.duty_cycle = duty_cycle
     except Exception:
         pass
+
+    # Report the actual physical PWM frequency in Hz (28000 - 105000 Hz)
+    reported_freq_hz = float(coil.frequency)
     
     # 4. TELEMETRY STREAM (80Hz)
     if t - last_telemetry > 0.0125:
@@ -265,9 +247,9 @@ while True:
         parity = bin(seed).count('1') % 2
         v_nodal = (noise * 3.3)
         
-        # PROTOCOL v150: [!S|SEED|NOISE|V_NODAL|PARITY|VIRT_FREQ|HRATE|COHERENCE|DEPTH]
+        # PROTOCOL v150: [!S|SEED|RAW_ADC_NORM|V_NODAL|PARITY|FREQ_HZ|HRATE|COHERENCE|DEPTH]
         sys.stdout.write("!S|{}|{:.8f}|{:.6f}|{}|{:.4f}|{:.4f}|{:.4f}|{:.4f}\r\n".format(
-            seed_hex, noise, v_nodal, parity, virtual_freq, latest_hrate, coherence, intelligence_depth
+            seed_hex, noise, v_nodal, parity, reported_freq_hz, latest_hrate, coherence, intelligence_depth
         ))
         last_telemetry = t
         

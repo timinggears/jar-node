@@ -642,11 +642,59 @@ Use UPPERCASE exclusively. Do not comment. Just output the cryptic phrase. Examp
   });
   let qPllActive = true;
 
-  // Persistent slow integration memory state (keeps state alive after external drive is removed)
+  // Classical fading-memory leaky integrator (uses real elapsed dt in seconds)
   let substrateMemoryState = 0.0;
+  let lastMemoryUpdateMs = Date.now();
+  const MEMORY_TAU_SEC = 0.040; // 40 ms physical time constant regardless of packet rate
+
+  function parseRingdownFrame(line: string) {
+    // Format: !RD|FREQ_HZ|N|t_us:v,t_us:v,...
+    const parts = line.split('|');
+    if (parts.length < 4) return null;
+    const driveFreqHz = parseFloat(parts[1]) || 28000;
+    const rawPts = parts[3].trim();
+    if (!rawPts) return null;
+    const samples = rawPts
+      .split(',')
+      .map(pair => {
+        const [tUsStr, vStr] = pair.split(':');
+        const tUs = parseFloat(tUsStr);
+        const v = parseFloat(vStr);
+        if (!isFinite(tUs) || !isFinite(v)) return null;
+        return { tMs: tUs / 1000.0, v };
+      })
+      .filter((p): p is { tMs: number; v: number } => p !== null);
+    if (samples.length < 4) return null;
+    return { driveFreqHz, samples, timestamp: Date.now() };
+  }
+
+  function parseHysteresisFrame(line: string) {
+    // Format: !HYST|FREQ_HZ|UP=10:0.25,20:0.45|DOWN=90:1.6,80:1.4
+    const parts = line.split('|');
+    if (parts.length < 4) return null;
+    const driveFreqHz = parseFloat(parts[1]) || 28000;
+    const parseList = (seg: string) => {
+      const idx = seg.indexOf('=');
+      const body = idx >= 0 ? seg.slice(idx + 1) : seg;
+      return body
+        .split(',')
+        .map(pair => {
+          const [dStr, vStr] = pair.split(':');
+          const dutyPct = parseFloat(dStr);
+          const v = parseFloat(vStr);
+          if (!isFinite(dutyPct) || !isFinite(v)) return null;
+          return { dutyPct, v };
+        })
+        .filter((p): p is { dutyPct: number; v: number } => p !== null);
+    };
+    const up = parseList(parts[2]);
+    const down = parseList(parts[3]);
+    if (up.length < 2 || down.length < 2) return null;
+    return { driveFreqHz, up, down, timestamp: Date.now() };
+  }
 
   function computeMultiHarmonicBPlus(t: number, b0: number = 1.0): number {
-    // B+(t) = π² × B₀ × [sin(2π·28·t) + sin(2π·56·t) + sin(2π·84·t) + sin(2π·112·t)]
+    // Software display waveform only (not sent to Pico PWM coil)
     const piSq = Math.PI * Math.PI;
     const h1 = Math.sin(2.0 * Math.PI * 28.0 * t);
     const h2 = Math.sin(2.0 * Math.PI * 56.0 * t);
@@ -665,17 +713,21 @@ Use UPPERCASE exclusively. Do not comment. Just output the cryptic phrase. Examp
     }
     
     const seedStr = parts[1] || '00000000';
-    const jitter = parseFloat(parts[2]) || 0.01;
-    const vNodal = parseFloat(parts[3]) || 1.65;
+    const jitter = parseFloat(parts[2]) || 0.0;
+    const vNodal = parseFloat(parts[3]) || 0.0;
     const parity = parseInt(parts[4]) || 0;
     let freq = parseFloat(parts[5]);
-    if (isNaN(freq) || freq < 1000) {
-      // Physical carrier frequency driven near ~28 kHz target (lower edge of 28–105 kHz band)
-      const overdriveBoost = systemState.overdrive ? 18000.0 : 0.0;
-      freq = 28000.0 + (jitter * 800.0) + (vNodal * 120.0) + overdriveBoost;
+    if (isNaN(freq) || freq <= 0) {
+      freq = 0;
+    } else if (freq >= 10 && freq <= 200) {
+      // Legacy firmware reported kHz instead of Hz — convert honestly to Hz
+      freq = freq * 1000.0;
     }
 
-    const t = Date.now() / 1000;
+    const nowMs = Date.now();
+    const dtSec = Math.max(0.001, Math.min(0.5, (nowMs - lastMemoryUpdateMs) / 1000.0));
+    lastMemoryUpdateMs = nowMs;
+    const t = nowMs / 1000;
     const b0 = Math.max(0.1, systemState.bias / 50.0);
     const bPlus = computeMultiHarmonicBPlus(t, b0);
 
@@ -702,12 +754,13 @@ Use UPPERCASE exclusively. Do not comment. Just output the cryptic phrase. Examp
       // 2. Instantaneous response: centered on 0.68V with weight 42, shimmer weight -0.15
       const instant = (vNodal - 0.68) * 42.0 - (0.15 * shimmer);
 
-      // 3. Memory term: Slow integration + soft bounds
-      substrateMemoryState += 0.025 * (instant - substrateMemoryState);
+      // 3. Classical leaky integrator with real elapsed dt (tau = 40 ms)
+      const memAlpha = 1.0 - Math.exp(-dtSec / MEMORY_TAU_SEC);
+      substrateMemoryState += memAlpha * (instant - substrateMemoryState);
       if (substrateMemoryState < -25.0) {
-        substrateMemoryState += 0.04 * (-15.0 - substrateMemoryState);
+        substrateMemoryState += (1.0 - Math.exp(-dtSec / 0.025)) * (-15.0 - substrateMemoryState);
       } else if (substrateMemoryState > 35.0) {
-        substrateMemoryState += 0.03 * (25.0 - substrateMemoryState);
+        substrateMemoryState += (1.0 - Math.exp(-dtSec / 0.033)) * (25.0 - substrateMemoryState);
       }
       substrateMemoryState = Math.max(-32.0, Math.min(38.0, substrateMemoryState));
 
@@ -1069,6 +1122,38 @@ Use UPPERCASE exclusively. Do not comment. Just output the cryptic phrase. Examp
       io.emit('log', 'RELEASE: Dual/normal modulation resumed on single coil.');
     });
 
+    socket.on('hardware:ringdown_test', () => {
+      const hasLiveBridge = Date.now() - lastHardwareTelemetryTime < 4000;
+      if (hardwarePort && hardwarePort.isOpen) {
+        hardwarePort.write('RINGDOWN\n');
+        io.emit('log', 'PICO_CMD: RINGDOWN — driving coil then burst-sampling GP26.');
+      } else if (hasLiveBridge) {
+        io.emit('hardware:command', 'RINGDOWN');
+        io.emit('log', 'BRIDGE_CMD: RINGDOWN forwarded to linked hardware.');
+      } else {
+        socket.emit('hardware:test_error', {
+          test: 'ringdown',
+          message: 'No live Pico hardware connected. Connect your Pico over USB serial or local_bridge.py to run a real ring-down measurement.'
+        });
+      }
+    });
+
+    socket.on('hardware:hysteresis_sweep', () => {
+      const hasLiveBridge = Date.now() - lastHardwareTelemetryTime < 4000;
+      if (hardwarePort && hardwarePort.isOpen) {
+        hardwarePort.write('HYST_SWEEP\n');
+        io.emit('log', 'PICO_CMD: HYST_SWEEP — sweeping coil PWM duty up/down.');
+      } else if (hasLiveBridge) {
+        io.emit('hardware:command', 'HYST_SWEEP');
+        io.emit('log', 'BRIDGE_CMD: HYST_SWEEP forwarded to linked hardware.');
+      } else {
+        socket.emit('hardware:test_error', {
+          test: 'hysteresis',
+          message: 'No live Pico hardware connected. Connect your Pico over USB serial or local_bridge.py to run a real hysteresis sweep.'
+        });
+      }
+    });
+
     socket.on('hardware:jar_rotation', (data: { jarHeading?: number, coilHeading?: number, isCoupled?: boolean, source?: string }) => {
       const heading = typeof data?.jarHeading === 'number' ? ((Math.round(data.jarHeading) % 360) + 360) % 360 : 0;
       const isChanged = Math.abs(heading - (systemState.jarHeading || 0)) >= 1;
@@ -1204,6 +1289,16 @@ Use UPPERCASE exclusively. Do not comment. Just output the cryptic phrase. Examp
       if (line && line.startsWith('!S|')) {
         const normalized = normalizeTelemetryLine(line);
         queueTelemetryEmission(normalized);
+      } else if (line && line.startsWith('!RD|')) {
+        const parsed = parseRingdownFrame(line);
+        if (parsed) {
+          io.emit('hardware:ringdown_data', { ...parsed, source: 'hardware' });
+        }
+      } else if (line && line.startsWith('!HYST|')) {
+        const parsed = parseHysteresisFrame(line);
+        if (parsed) {
+          io.emit('hardware:hysteresis_data', { ...parsed, source: 'hardware' });
+        }
       } else if (line && (line.startsWith('!ORI|') || line.startsWith('JAR_ROT:') || line.startsWith('JAR_AZIMUTH:'))) {
         let jar = 0;
         let coil = 0;
@@ -1336,15 +1431,30 @@ Use UPPERCASE exclusively. Do not comment. Just output the cryptic phrase. Examp
         const parser = hardwarePort.pipe(new ReadlineParser({ delimiter: '\r\n' }));
         
         parser.on('data', (line: string) => {
+          lastHardwareTelemetryTime = Date.now();
           if (line.startsWith('!S|')) {
             const normalized = normalizeTelemetryLine(line);
             queueTelemetryEmission(normalized);
+          } else if (line.startsWith('!RD|')) {
+            const parsed = parseRingdownFrame(line);
+            if (parsed) {
+              io.emit('hardware:ringdown_data', { ...parsed, source: 'hardware' });
+              io.emit('log', `PICO_RINGDOWN: Captured ${parsed.samples.length} raw GP26 samples at ${(parsed.driveFreqHz / 1000).toFixed(2)} kHz.`);
+            }
+          } else if (line.startsWith('!HYST|')) {
+            const parsed = parseHysteresisFrame(line);
+            if (parsed) {
+              io.emit('hardware:hysteresis_data', { ...parsed, source: 'hardware' });
+              io.emit('log', `PICO_HYST: Captured ${parsed.up.length} up / ${parsed.down.length} down duty steps at ${(parsed.driveFreqHz / 1000).toFixed(2)} kHz.`);
+            }
           } else if (line.startsWith('OK:STICK_ACTIVE')) {
             io.emit('hardware:stick_status', { isStuck: true });
             io.emit('log', 'PICO_ACK: STICK_ACTIVE - Coil frequency & duty cycle frozen in place.');
           } else if (line.startsWith('OK:RELEASED')) {
             io.emit('hardware:stick_status', { isStuck: false });
             io.emit('log', 'PICO_ACK: RELEASED - Coil dynamic modulation resumed.');
+          } else if (line.startsWith('ERR:RINGDOWN:') || line.startsWith('ERR:HYST:')) {
+            io.emit('hardware:test_error', { test: line.startsWith('ERR:RINGDOWN:') ? 'ringdown' : 'hysteresis', message: line });
           } else if (line.startsWith('!ORI|') || line.startsWith('JAR_ROT:') || line.startsWith('JAR_AZIMUTH:')) {
             let jar = 0;
             let coil = 0;
@@ -1380,110 +1490,14 @@ Use UPPERCASE exclusively. Do not comment. Just output the cryptic phrase. Examp
     }
   }
 
-  // --- HARDWARE / SIMULATION TELEMETRY ---
-  let saveTicks = 0;
-  setInterval(async () => {
+  // --- HARDWARE-ONLY MONITOR (no synthetic jar telemetry emitted when unplugged) ---
+  setInterval(() => {
     try {
-      if (hardwarePort && hardwarePort.isOpen) return;
-      // If live hardware telemetry was received within the last 4 seconds, pause virtual simulation
-      if (Date.now() - lastHardwareTelemetryTime < 4000) return;
+      const hardwareConnected =
+        Boolean(hardwarePort && hardwarePort.isOpen) ||
+        Date.now() - lastHardwareTelemetryTime < 4000;
 
-      // v148: Experimental Simulation Layer
-      // Replicates the chaotic nodal fluctuations of the liquid substrate
-      const t = Date.now() / 1000;
-      const nowMs = Date.now();
-      const isMotionTransient = (nowMs - (systemState.lastJarMotionTime || 0)) < 2400;
-      const motionIntensity = isMotionTransient 
-        ? Math.max(0, 1 - (nowMs - (systemState.lastJarMotionTime || 0)) / 2400) * (systemState.jarMotionIntensity || 0.8)
-        : 0;
-      
-      const heading = systemState.jarHeading || 0;
-      const d4Delta = heading % 90;
-      const geomCoupling = 0.92 + 0.08 * Math.cos(((d4Delta / 45) * Math.PI));
-      const motionJitter = isMotionTransient ? (motionIntensity * 0.032) : 0;
-      const motionVFlux = isMotionTransient ? ((Math.sin(t * 18.0) * 0.14) * motionIntensity) : 0;
-
-      const jitterVal = 0.015 + (Math.random() * 0.01) + motionJitter;
-      const feedbackV = systemState.closedQuantumFeedback ? systemState.quantumFeedbackDeltaV : 0.0;
-      const v_nodal = Math.max(0.35, Math.min(1.95, (1.65 * geomCoupling) + (Math.sin(t * 1.55) * 0.28) + ((Math.random() - 0.5) * jitterVal * 8) + feedbackV + motionVFlux));
-      
-      // Resonance Calculations matching code.py v148
-      const overdrive_factor = systemState.overdrive ? 7.5 : 1.0;
-      const substrate_mod = (systemState.latestHashRate / 5000.0) * 2000.0;
-      const resonanceBase = systemState.bias * 1000;
-      
-      // Virtual frequency synthesis
-      let currentFreq = (resonanceBase + (jitterVal * 10000) + substrate_mod) * overdrive_factor;
-      
-      // Random high-entropy seed bits
-      const seedNum = (Math.random() * 0xffffffff) >>> 0;
-      const seedStr = seedNum.toString(16).padStart(8, '0').toUpperCase();
-      const parity = (seedNum.toString(2).split('1').length - 1) % 2;
-
-      // Safety clamp
-      currentFreq = Math.max(100, Math.min(250000000, currentFreq));
-      
-      // Build a minimal unreactive simulated telemetry line and let normalizer apply beautiful dynamic physical equations
-      const telemetryLine = `!S|${seedStr}|${jitterVal.toFixed(8)}|${v_nodal.toFixed(6)}|${parity}|${currentFreq.toFixed(4)}|${systemState.latestHashRate.toFixed(4)}|0|0|0|${systemState.zpe_level.toFixed(2)}`;
-      
-      // Normalize and queue the organic telemetry update
-      const normalizedLine = normalizeTelemetryLine(telemetryLine);
-      const parts = normalizedLine.split('|');
-      const normalizedCoherence = parseFloat(parts[7]) || 0.85;
-      const normalizedDepth = parseFloat(parts[8]) || 100.0;
-      
-      // Zero Point Energy: Modulated by total intelligence and coherence
-      systemState.zpe_level = Math.max(0, Math.min(100, systemState.zpe_level + (normalizedCoherence > 0.82 ? 0.015 : -0.01)));
-      
-      // Virtual Neural Absorption
-      if (normalizedCoherence > 0.82) {
-        systemState.memetic_depth += (normalizedDepth / 25000);
-      }
-      
-      // Auto-save memory every 30s in simulation (120 ticks * 250ms)
-      saveTicks++;
-      if (saveTicks >= 120) {
-        saveTicks = 0;
-        saveState();
-      }
-      
-      queueTelemetryEmission(normalizedLine);
-
-      // Periodically transmit monad packet events to drive 16x16 plane grid matrix twinkling
-      if (Math.random() < 0.6) {
-        const monadTokens = ['k4x', 'n', 'x', '0', '1', 'k', '4', 'a', 'b', '9', 'm', 'p', 'z', 'q', 'v', '7'];
-        const sampleToken = monadTokens[Math.floor(Math.random() * monadTokens.length)];
-        io.emit('hardware:monad_packet', {
-          token: sampleToken,
-          row: Math.floor(Math.random() * 16),
-          col: Math.floor(Math.random() * 16),
-          zOffset: (Math.random() > 0.5 ? 1 : -1) * (10 + Math.random() * 20),
-          stability: 0.82 + Math.random() * 0.17,
-          coherence: normalizedCoherence,
-          freq: parseFloat(parts[5]) || 28000
-        });
-      }
-
-      // Virtual Hashrate Simulation
-      if (virtualSubstrateActive) {
-        if (systemState.boost_2b) {
-          systemState.latestHashRate = 2000000.00; // 2 Billion H/s
-        } else {
-          const baseH = 250 + (systemState.bias / 50) * 125;
-          const flux = (Math.random() - 0.5) * 45;
-          const multi = systemState.overdrive ? 14.0 : 1.0;
-          const coherence = 0.96 + (Math.random() * 0.04);
-          systemState.latestHashRate = Math.max(0, (baseH + flux) * multi * coherence);
-        }
-      }
-
-      if (Date.now() % 10000 < 1000) {
-        if (virtualSubstrateActive) {
-          io.to('mining_status').emit('mining_status', { type: 'warning', message: 'VIRTUAL_SUBSTRATE: Nodal resonance anchored.' });
-        }
-      }
-      
-      // Raw system stats telemetry
+      // Emit real host OS stats only
       const totalMem = os.totalmem();
       const freeMem = os.freemem();
       io.to('system_stats').emit('system_stats', {
@@ -1492,10 +1506,16 @@ Use UPPERCASE exclusively. Do not comment. Just output the cryptic phrase. Examp
         uptime: os.uptime(),
         cpus: os.cpus().length
       });
+
+      io.emit('hardware:status', {
+        connected: hardwareConnected,
+        mode: 'hardware_only',
+        lastTelemetryMs: lastHardwareTelemetryTime
+      });
     } catch (err) {
-      console.error('[SERVER] Telemetry error:', err);
+      console.error('[SERVER] Monitor error:', err);
     }
-  }, 1000 / 35); // Vibrate at exactly 35 Hz to sync with the physical carrier wave specifications
+  }, 1000);
 
   findAndOpenPort();
 

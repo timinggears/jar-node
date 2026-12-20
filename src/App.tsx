@@ -240,6 +240,7 @@ export default function App() {
   const isCognitiveBridgeActiveRef = useRef(isCognitiveBridgeActive);
   isCognitiveBridgeActiveRef.current = isCognitiveBridgeActive;
   const phaseMemoryRef = useRef<number>(0.0);
+  const lastPhaseMemoryTimeRef = useRef<number>(Date.now());
   const lastUpdateRef = useRef(Date.now());
   const pendingTelemetryRef = useRef<any>(null);
 
@@ -711,8 +712,11 @@ export default function App() {
       // 2. Instantaneous response: centered on 0.68V with weight 42, shimmer weight -0.15
       const instant = (effV - 0.68) * 42.0 - (0.15 * shimmer);
 
-      // 3. Memory term: Slow integration + soft bounds
-      phaseMemoryRef.current += 0.025 * (instant - phaseMemoryRef.current);
+      // 3. Classical leaky integrator with real elapsed dt (tau = 40 ms)
+      const nowMemMs = Date.now();
+      const dtMemSec = Math.max(0.001, Math.min(0.5, (nowMemMs - lastPhaseMemoryTimeRef.current) / 1000.0));
+      lastPhaseMemoryTimeRef.current = nowMemMs;
+      phaseMemoryRef.current += (1.0 - Math.exp(-dtMemSec / 0.040)) * (instant - phaseMemoryRef.current);
       
       // CLOSED PHYSICAL-QUANTUM FEEDBACK:
       // Direct state collapse injection into the dielectric substrate stick
@@ -720,9 +724,9 @@ export default function App() {
         phaseMemoryRef.current += quantumFeedbackRef.current.deltaM * 0.15;
       }
       if (phaseMemoryRef.current < -25.0) {
-        phaseMemoryRef.current += 0.04 * (-15.0 - phaseMemoryRef.current);
+        phaseMemoryRef.current += (1.0 - Math.exp(-dtMemSec / 0.025)) * (-15.0 - phaseMemoryRef.current);
       } else if (phaseMemoryRef.current > 35.0) {
-        phaseMemoryRef.current += 0.03 * (25.0 - phaseMemoryRef.current);
+        phaseMemoryRef.current += (1.0 - Math.exp(-dtMemSec / 0.033)) * (25.0 - phaseMemoryRef.current);
       }
       phaseMemoryRef.current = Math.max(-32.0, Math.min(38.0, phaseMemoryRef.current));
       memory = phaseMemoryRef.current;
@@ -2070,6 +2074,8 @@ export default function App() {
             <PhaseDynamicsLabMemo
               stats={stats}
               carrierBias={carrierBias}
+              socket={socketRef.current}
+              hardwareConnected={hardwareState === 'connected' || hardwareState === 'bridged'}
               onLog={addLog}
               onTuneBias={handleCarrierBiasChange}
               onOpenAttestation={handleOpenNodeMesh}
@@ -2415,7 +2421,9 @@ export default function App() {
           {/* Frequency & Coherence stats */}
           <div className="hidden lg:flex items-center gap-2 border-l border-white/10 pl-2 text-[8px]">
             <span className="text-zinc-500">FREQ:</span>
-            <span className="text-[#00ffcc] font-mono font-bold">{(stats.frequency / 1000).toFixed(2)}G</span>
+            <span className="text-[#00ffcc] font-mono font-bold">
+              {stats.frequency > 0 ? `${(stats.frequency / 1000).toFixed(2)} kHz` : '—'}
+            </span>
             <span className="text-zinc-500 ml-1">COH:</span>
             <span className={`font-mono font-bold ${stats.coherence < 0.4 ? 'text-red-400' : 'text-emerald-300'}`}>
               {(stats.coherence * 100).toFixed(0)}%
@@ -2460,8 +2468,8 @@ export default function App() {
           animate={{ y: 0, opacity: 1 }}
           className="fixed bottom-24 left-1/2 -translate-x-1/2 z-[100] bg-yellow-500/10 border border-yellow-500/30 p-2 px-4 rounded-full flex items-center gap-3 backdrop-blur-sm pointer-events-none"
         >
-          <AlertTriangle className="w-3 h-3 text-yellow-500 animate-pulse" />
-          <p className="text-[8px] font-bold text-yellow-400 uppercase tracking-widest">Hardware Link Offline - Simulation Active</p>
+          <AlertTriangle className="w-3 h-3 text-yellow-500" />
+          <p className="text-[8px] font-bold text-yellow-400 uppercase tracking-widest">Pico Hardware Offline — Waiting for Real Serial / Bridge Data</p>
         </motion.div>
       )}
 

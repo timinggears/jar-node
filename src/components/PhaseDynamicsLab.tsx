@@ -1,237 +1,374 @@
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
- * 
- * PHASE-OUT DYNAMICS & MEMORY STICK LABORATORY
- * Live comparative physics engine between the Original (collapsed immediately, no stick)
- * and Modified Phase-Out equation (persistent slow integrating memory term + multi-harmonic drive B+(t))
+ *
+ * Physical Ring-Down, Hysteresis & Classical Reservoir Verification Lab
+ * Strictly hardware-only for ring-down / hysteresis captures (zero simulated traces).
  */
 
-import React, { useState, useEffect, useRef } from 'react';
-import { 
-  Activity, 
-  Zap, 
-  RotateCcw, 
-  Play, 
-  Square, 
-  Sliders, 
-  Layers, 
-  ArrowRight, 
-  CheckCircle2, 
-  AlertTriangle, 
-  HelpCircle,
-  TrendingUp,
-  Cpu,
-  RefreshCw,
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import {
+  Activity,
+  RotateCcw,
+  Layers,
+  Trash2,
+  AlertTriangle,
+  Power,
   Waves,
-  Sparkles,
-  ShieldCheck,
-  Power
+  CheckCircle2,
+  Gauge,
 } from 'lucide-react';
+import type { Socket } from 'socket.io-client';
 import { SystemStats } from '../types';
+import {
+  evaluatePhysicsBudget,
+  fitRingdownDecay,
+  analyzeHysteresis,
+  formatSci,
+  formatFreq,
+  Q_BENCHMARKS,
+  type RingdownRun,
+  type HysteresisRun,
+  type SampleTag,
+} from '../utils/physicsBudget';
 
 interface PhaseDynamicsLabProps {
   stats: SystemStats;
   carrierBias: number;
+  socket?: Socket | null;
+  hardwareConnected?: boolean;
   onLog?: (msg: string, type?: 'info' | 'success' | 'warning' | 'error') => void;
   onTuneBias?: (val: number) => void;
   onOpenAttestation?: () => void;
   onOpenQiskitLab?: () => void;
 }
 
-export default function PhaseDynamicsLab({ 
-  stats, 
-  carrierBias, 
-  onLog, 
-  onTuneBias,
-  onOpenAttestation,
-  onOpenQiskitLab
+const STORAGE_RD_KEY = 'jar_hw_ringdown_runs_v1';
+const STORAGE_HYST_KEY = 'jar_hw_hysteresis_runs_v1';
+
+const SAMPLE_TAG_LABELS: Record<SampleTag, string> = {
+  empty: 'Empty vessel (coil only)',
+  oil_only: 'Vessel + oil only',
+  oil_carbon: 'Vessel + oil + carbon',
+  custom: 'Custom sample',
+};
+
+const TRACE_COLORS: Record<SampleTag, string> = {
+  empty: '#94a3b8',
+  oil_only: '#38bdf8',
+  oil_carbon: '#2dd4bf',
+  custom: '#f59e0b',
+};
+
+export default function PhaseDynamicsLab({
+  stats,
+  carrierBias,
+  socket = null,
+  hardwareConnected = false,
+  onLog,
+  onOpenQiskitLab,
 }: PhaseDynamicsLabProps) {
-  // Current active equation model ('modified' = current stick equation, 'original' = legacy no stick)
+  // Software leaky-integrator model selector
   const [model, setModel] = useState<'modified' | 'original'>(stats.phaseModel || 'modified');
-  // External drive active state (test what happens when drive stops!)
   const [driveActive, setDriveActive] = useState<boolean>(true);
-  
-  // Local telemetry simulation states for interactive sandbox
-  const [simVoltage, setSimVoltage] = useState<number>(stats.vNodal || 1.42);
-  const [simJitter, setSimJitter] = useState<number>(stats.jitter || 0.02);
+
   const [liveMemory, setLiveMemory] = useState<number>(stats.memoryStick || 0);
   const [livePhaseOut, setLivePhaseOut] = useState<number>(stats.phaseOut || 18.0);
-  const [liveCoherence, setLiveCoherence] = useState<number>(stats.coherence || 0.95);
-  const [liveBPlus, setLiveBPlus] = useState<number>(0);
+  const [liveCoherence, setLiveCoherence] = useState<number>(stats.coherence || 0);
 
-  // History buffer for oscilloscope
+  // First-principles physics checker state (defaulting to actual Pico coil frequency: 28 kHz)
+  const [checkFreqHz, setCheckFreqHz] = useState<number>(
+    stats.frequency >= 1000 ? stats.frequency : 28000
+  );
+  const [checkTauMs, setCheckTauMs] = useState<number>(1.0);
+  const [checkTempK, setCheckTempK] = useState<number>(300);
+
+  // Real hardware ring-down & hysteresis state
+  const [sampleTag, setSampleTag] = useState<SampleTag>('empty');
+  const [isWaitingRd, setIsWaitingRd] = useState<boolean>(false);
+  const [isWaitingHyst, setIsWaitingHyst] = useState<boolean>(false);
+  const [testNotice, setTestNotice] = useState<{ kind: 'error' | 'info' | 'ok'; text: string } | null>(null);
+
+  const [ringdownRuns, setRingdownRuns] = useState<RingdownRun[]>(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_RD_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed)
+        ? parsed.filter((r: RingdownRun) => r.source === 'hardware')
+        : [];
+    } catch {
+      return [];
+    }
+  });
+
+  const [hysteresisRuns, setHysteresisRuns] = useState<HysteresisRun[]>(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_HYST_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed)
+        ? parsed.filter((r: HysteresisRun) => r.source === 'hardware')
+        : [];
+    } catch {
+      return [];
+    }
+  });
+
+  const sampleTagRef = useRef<SampleTag>(sampleTag);
+  sampleTagRef.current = sampleTag;
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_RD_KEY, JSON.stringify(ringdownRuns.slice(0, 12)));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [ringdownRuns]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_HYST_KEY, JSON.stringify(hysteresisRuns.slice(0, 8)));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [hysteresisRuns]);
+
+  // Listen for real Pico hardware captures
+  useEffect(() => {
+    if (!socket) return;
+
+    const onRingdown = (payload: {
+      driveFreqHz: number;
+      samples: Array<{ tMs: number; v: number }>;
+      timestamp?: number;
+      source?: string;
+    }) => {
+      if (payload?.source !== 'hardware' || !Array.isArray(payload.samples) || payload.samples.length < 4) {
+        return;
+      }
+      setIsWaitingRd(false);
+      const tag = sampleTagRef.current;
+      const fit = fitRingdownDecay(payload.samples, payload.driveFreqHz || 28000);
+      const peakV = Math.max(...payload.samples.map(p => p.v));
+      const baselineV = payload.samples.slice(-Math.max(3, Math.floor(payload.samples.length * 0.2)))
+        .reduce((acc, p) => acc + p.v, 0) / Math.max(3, Math.floor(payload.samples.length * 0.2));
+
+      const run: RingdownRun = {
+        id: `hw-rd-${Date.now()}`,
+        timestamp: payload.timestamp || Date.now(),
+        tag,
+        label: SAMPLE_TAG_LABELS[tag],
+        source: 'hardware',
+        driveFreqHz: payload.driveFreqHz,
+        baselineV,
+        peakV,
+        samples: payload.samples,
+        fit,
+      };
+      setRingdownRuns(prev => [run, ...prev].slice(0, 12));
+      setTestNotice({
+        kind: 'ok',
+        text: `Captured ${payload.samples.length} raw GP26 samples (${formatFreq(payload.driveFreqHz)}). Fitted tau: ${fit.tauMs !== null ? `${fit.tauMs.toFixed(3)} ms` : 'no clear exponential decay'}.`,
+      });
+      onLog?.(`[RINGDOWN] Captured real GP26 trace (${SAMPLE_TAG_LABELS[tag]}).`, 'success');
+    };
+
+    const onHysteresis = (payload: {
+      driveFreqHz: number;
+      up: Array<{ dutyPct: number; v: number }>;
+      down: Array<{ dutyPct: number; v: number }>;
+      timestamp?: number;
+      source?: string;
+    }) => {
+      if (payload?.source !== 'hardware' || !Array.isArray(payload.up) || !Array.isArray(payload.down)) {
+        return;
+      }
+      setIsWaitingHyst(false);
+      const tag = sampleTagRef.current;
+      const analysis = analyzeHysteresis(payload.up, payload.down);
+      const run: HysteresisRun = {
+        id: `hw-hyst-${Date.now()}`,
+        timestamp: payload.timestamp || Date.now(),
+        tag,
+        source: 'hardware',
+        driveFreqHz: payload.driveFreqHz,
+        up: payload.up,
+        down: payload.down,
+        ...analysis,
+      };
+      setHysteresisRuns(prev => [run, ...prev].slice(0, 8));
+      setTestNotice({
+        kind: 'ok',
+        text: `Captured hysteresis sweep at ${formatFreq(payload.driveFreqHz)} (max gap ${analysis.maxGapV.toFixed(4)} V).`,
+      });
+      onLog?.(`[HYST_SWEEP] Captured real sweep (${SAMPLE_TAG_LABELS[tag]}).`, 'success');
+    };
+
+    const onTestError = (err: { test?: string; message?: string }) => {
+      setIsWaitingRd(false);
+      setIsWaitingHyst(false);
+      setTestNotice({
+        kind: 'error',
+        text: err?.message || 'Hardware test failed.',
+      });
+    };
+
+    socket.on('hardware:ringdown_data', onRingdown);
+    socket.on('hardware:hysteresis_data', onHysteresis);
+    socket.on('hardware:test_error', onTestError);
+    return () => {
+      socket.off('hardware:ringdown_data', onRingdown);
+      socket.off('hardware:hysteresis_data', onHysteresis);
+      socket.off('hardware:test_error', onTestError);
+    };
+  }, [socket, onLog]);
+
+  const handleRunRingdown = () => {
+    if (!socket || !hardwareConnected) {
+      setTestNotice({
+        kind: 'error',
+        text: 'No live Pico connected. Plug in your Pico (or start local_bridge.py) to run a real GP26 ring-down capture.',
+      });
+      return;
+    }
+    setIsWaitingRd(true);
+    setTestNotice({
+      kind: 'info',
+      text: `Sending RINGDOWN command to Pico for "${SAMPLE_TAG_LABELS[sampleTag]}"...`,
+    });
+    socket.emit('hardware:ringdown_test');
+  };
+
+  const handleRunHysteresis = () => {
+    if (!socket || !hardwareConnected) {
+      setTestNotice({
+        kind: 'error',
+        text: 'No live Pico connected. Plug in your Pico (or start local_bridge.py) to run a real PWM hysteresis sweep.',
+      });
+      return;
+    }
+    setIsWaitingHyst(true);
+    setTestNotice({
+      kind: 'info',
+      text: `Sending HYST_SWEEP command to Pico for "${SAMPLE_TAG_LABELS[sampleTag]}"...`,
+    });
+    socket.emit('hardware:hysteresis_sweep');
+  };
+
+  const physicsCheck = useMemo(
+    () => evaluatePhysicsBudget(checkFreqHz, checkTauMs, checkTempK),
+    [checkFreqHz, checkTauMs, checkTempK]
+  );
+
+  // Canvas history for software filter view
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const historyRef = useRef<Array<{
-    t: number;
-    instant: number;
-    memory: number;
-    osc: number;
-    phaseOut: number;
-    coherence: number;
-    bPlus: number;
-    driveOn: boolean;
-  }>>([]);
+  const historyRef = useRef<
+    Array<{
+      t: number;
+      instant: number;
+      memory: number;
+      phaseOut: number;
+      driveOn: boolean;
+    }>
+  >([]);
 
-  // Fetch or sync server phase model
   const handleSwitchModel = async (newModel: 'modified' | 'original') => {
     setModel(newModel);
     try {
       const res = await fetch('/api/physics/phase-model', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: newModel })
+        body: JSON.stringify({ model: newModel }),
       });
       if (res.ok) {
-        onLog?.(`[PHASE_PHYSICS]: Switched active equation engine to ${newModel.toUpperCase()}`, 'info');
+        onLog?.(`[PHASE_FILTER]: Switched software equation to ${newModel.toUpperCase()}`, 'info');
       }
-    } catch (e) {
-      console.warn('Failed to persist model switch on server', e);
-    }
-  };
-
-  // Toggle external drive to test relaxation / stick
-  const handleToggleDrive = () => {
-    const next = !driveActive;
-    setDriveActive(next);
-    if (!next) {
-      onLog?.(`[DRIVE_CUTOFF]: External drive removed. Observing substrate phase relaxation...`, 'warning');
-    } else {
-      onLog?.(`[DRIVE_RESTORED]: External multi-harmonic drive B+(t) restored.`, 'success');
+    } catch {
+      // ignore network error
     }
   };
 
   const statsRef = useRef(stats);
-  useEffect(() => {
-    statsRef.current = stats;
-  }, [stats]);
+  statsRef.current = stats;
+  const hardwareConnectedRef = useRef(hardwareConnected);
+  hardwareConnectedRef.current = hardwareConnected;
+  const liveMemoryRef = useRef(liveMemory);
+  liveMemoryRef.current = liveMemory;
 
-  const carrierBiasRef = useRef(carrierBias);
-  useEffect(() => {
-    carrierBiasRef.current = carrierBias;
-  }, [carrierBias]);
-
-  // Animation and physics simulation step
+  // Software leaky-integrator view using REAL elapsed dt (no fake sensor generator when offline)
   useEffect(() => {
     let animId: number;
-    let localMemory = liveMemory;
-    let lastRenderTime = 0;
-    let lastStateUpdateTime = 0;
+    let localMemory = liveMemoryRef.current;
+    let lastRenderTime = performance.now();
+    let lastStateUpdateTime = performance.now();
 
     const tick = (timestamp: number) => {
-      // Throttle oscilloscope render to ~30 FPS
-      if (timestamp - lastRenderTime < 32) {
+      const elapsedMs = timestamp - lastRenderTime;
+      if (elapsedMs < 32) {
         animId = requestAnimationFrame(tick);
         return;
       }
+      const dtSec = Math.max(0.001, Math.min(0.25, elapsedMs / 1000));
       lastRenderTime = timestamp;
 
       const currentStats = statsRef.current;
-      const currentBias = carrierBiasRef.current;
-
+      const isLive = hardwareConnectedRef.current;
       const t = Date.now() / 1000;
-      const v = driveActive ? (currentStats.vNodal || 1.42) : 0.08; // residual noise if drive cut
-      const jit = driveActive ? (currentStats.jitter || 0.02) : 0.005;
-      const b0 = driveActive ? Math.max(0.1, currentBias / 50.0) : 0.0;
 
-      // Multi-Harmonic Field Drive:
-      // B+(t) = π² × B₀ × [sin(2π·28·t) + sin(2π·56·t) + sin(2π·84·t) + sin(2π·112·t)]
-      const piSq = Math.PI * Math.PI;
-      const h1 = Math.sin(2.0 * Math.PI * 28.0 * t);
-      const h2 = Math.sin(2.0 * Math.PI * 56.0 * t);
-      const h3 = Math.sin(2.0 * Math.PI * 84.0 * t);
-      const h4 = Math.sin(2.0 * Math.PI * 112.0 * t);
-      const bPlus = piSq * b0 * (h1 + h2 + h3 + h4);
+      // Only feed real incoming sensor values when connected; hold 0 when offline
+      const v = isLive && driveActive ? (currentStats.vNodal || 0) : 0;
+      const jit = isLive && driveActive ? (currentStats.jitter || 0) : 0;
 
       let instant = 0;
-      let osc = 0;
-      let pOut = 0;
+      let pOut = 18.0;
       let coh = 0;
 
       if (model === 'original') {
-        // ORIGINAL PHASE-OUT EQUATION:
-        // shimmer   = 30 + (jitter * 45)
-        // phase_out = (voltage * 98) - (0.27 * shimmer) + (15 * sin(2π * 35 * t))
-        // phase_out = clamp(phase_out, -58, 58)
-        // coherence = 0.95 - |phase_out| / 95 (peaks only at zero)
-        // This version collapsed immediately after the drive stopped. No stick.
-        const shimmer = 30.0 + (jit * 45.0);
-        osc = driveActive ? 15.0 * Math.sin(2.0 * Math.PI * 35.0 * t) : 0;
-        const rawLegacy = (v * 98.0) - (0.27 * shimmer) + osc;
-        pOut = 18.0 + 10.0 * Math.tanh(rawLegacy / 45.0);
-        pOut = Math.max(8.0, Math.min(28.0, pOut));
-        
-        // Immediate baseline return if drive cut
-        if (!driveActive) {
-          pOut = 18.0;
-        }
-
-        const distCenter = Math.abs(pOut - 18.0);
-        coh = Math.max(0.01, 0.95 - (distCenter / 20.0));
-        localMemory = 0; // No memory term!
+        const shimmer = 30.0 + jit * 45.0;
+        const osc = isLive && driveActive ? 15.0 * Math.sin(2.0 * Math.PI * 35.0 * t) : 0;
+        const rawLegacy = v * 98.0 - 0.27 * shimmer + osc;
+        pOut = isLive && driveActive
+          ? Math.max(8.0, Math.min(28.0, 18.0 + 10.0 * Math.tanh(rawLegacy / 45.0)))
+          : 18.0;
+        coh = isLive ? Math.max(0.01, 0.95 - Math.abs(pOut - 18.0) / 20.0) : 0;
+        localMemory = 0;
       } else {
-        // MODIFIED PHASE-OUT EQUATION (CURRENT):
-        // shimmer   = 22 + (jitter * 38)
-        // instant   = (voltage - 0.68) * 42 - 0.15 * shimmer
-        // memory   += 0.025 * (instant - memory) * (dt / 0.001)          # slow integration
-        // memory    = clamp(memory, -40, 40)
-        // osc       = 6 * sin(2π * 28 * t)
-        // phase_out = 0.65 * instant + 0.90 * memory + 0.25 * osc
-        // phase_out = clamp(phase_out, -55, 55)
-        // Coherence is now highest in a moderate band of |phase_out| (roughly 8–28), not only at zero.
-        const shimmer = 22.0 + (jit * 38.0);
-        instant = (v - 0.68) * 42.0 - (0.15 * shimmer);
+        const shimmer = 22.0 + jit * 38.0;
+        instant = isLive && driveActive ? (v - 0.68) * 42.0 - 0.15 * shimmer : 0;
 
-        if (driveActive) {
-          localMemory += 0.025 * (instant - localMemory);
-        } else {
-          // Slow passive dissipation without external drive - the stick persists!
-          localMemory += 0.004 * (0 - localMemory); 
-        }
+        // Real-time exponential leaky integrator: tau = 40 ms (active), 250 ms (decaying)
+        const tauSec = isLive && driveActive ? 0.040 : 0.250;
+        const alpha = 1.0 - Math.exp(-dtSec / tauSec);
+        localMemory += alpha * (instant - localMemory);
+
         if (localMemory < -25.0) {
-          localMemory += 0.04 * (-15.0 - localMemory);
+          localMemory += (1.0 - Math.exp(-dtSec / 0.025)) * (-15.0 - localMemory);
         } else if (localMemory > 35.0) {
-          localMemory += 0.03 * (25.0 - localMemory);
+          localMemory += (1.0 - Math.exp(-dtSec / 0.033)) * (25.0 - localMemory);
         }
         localMemory = Math.max(-32.0, Math.min(38.0, localMemory));
 
-        osc = driveActive ? 6.0 * Math.sin(2.0 * Math.PI * 28.0 * t) : 0;
-        // Phase-out calculation strictly calibrated to the [8.0, 28.0] range
+        const osc = isLive && driveActive ? 6.0 * Math.sin(2.0 * Math.PI * 28.0 * t) : 0;
         const rawSwing = 0.45 * instant + 0.35 * localMemory + 0.20 * osc;
-        pOut = 18.0 + 10.0 * Math.tanh(rawSwing / 20.0);
-        pOut = Math.max(8.0, Math.min(28.0, pOut));
-
-        // Coherence: Maximum in the stable 8–28 sweet spot
-        const distCenter = Math.abs(pOut - 18.0);
-        coh = 0.98 - (distCenter / 10.0) * 0.05;
+        pOut = Math.max(8.0, Math.min(28.0, 18.0 + 10.0 * Math.tanh(rawSwing / 20.0)));
+        coh = isLive ? 0.98 - (Math.abs(pOut - 18.0) / 10.0) * 0.05 : 0;
       }
 
-      // Throttle React state dispatches to ~5 Hz (every 200ms) to prevent UI frame drops
       if (timestamp - lastStateUpdateTime > 200) {
         lastStateUpdateTime = timestamp;
         setLiveMemory(localMemory);
         setLivePhaseOut(pOut);
         setLiveCoherence(coh);
-        setLiveBPlus(bPlus);
       }
 
-      // Record oscilloscope history
-      const hist = historyRef.current;
-      hist.push({
-        t,
-        instant,
-        memory: localMemory,
-        osc,
-        phaseOut: pOut,
-        coherence: coh,
-        bPlus,
-        driveOn: driveActive
-      });
-      if (hist.length > 250) hist.shift();
+      if (isLive) {
+        const hist = historyRef.current;
+        hist.push({ t, instant, memory: localMemory, phaseOut: pOut, driveOn: driveActive });
+        if (hist.length > 240) hist.shift();
+      }
 
-      // Render Canvas Oscilloscope
-      drawOscilloscope();
-
+      drawOscilloscope(isLive);
       animId = requestAnimationFrame(tick);
     };
 
@@ -239,8 +376,7 @@ export default function PhaseDynamicsLab({
     return () => cancelAnimationFrame(animId);
   }, [model, driveActive]);
 
-  // Render Oscilloscope Canvas
-  const drawOscilloscope = () => {
+  const drawOscilloscope = (isLive: boolean) => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
@@ -250,449 +386,574 @@ export default function PhaseDynamicsLab({
     const h = canvas.height;
     ctx.clearRect(0, 0, w, h);
 
-    // Grid lines
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.05)';
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.06)';
     ctx.lineWidth = 1;
-    for (let x = 0; x < w; x += 40) {
+    for (let x = 0; x < w; x += 44) {
       ctx.beginPath();
       ctx.moveTo(x, 0);
       ctx.lineTo(x, h);
       ctx.stroke();
     }
-    for (let y = 0; y < h; y += 30) {
-      ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(w, y);
-      ctx.stroke();
-    }
-
-    // Zero-axis center line
     const midY = h / 2;
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.15)';
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
     ctx.beginPath();
     ctx.moveTo(0, midY);
     ctx.lineTo(w, midY);
     ctx.stroke();
 
-    // High Coherence Band Shading for Modified Model (between 8° and 28°)
-    if (model === 'modified') {
-      const scaleDeg = h / 130;
-      const yTopSweet = midY - (28 * scaleDeg);
-      const yBotSweet = midY - (8 * scaleDeg);
-      const yTopSweetNeg = midY + (8 * scaleDeg);
-      const yBotSweetNeg = midY + (28 * scaleDeg);
-
-      ctx.fillStyle = 'rgba(0, 255, 204, 0.04)';
-      ctx.fillRect(0, yTopSweet, w, yBotSweet - yTopSweet);
-      ctx.fillRect(0, yTopSweetNeg, w, yBotSweetNeg - yTopSweetNeg);
-
-      ctx.fillStyle = 'rgba(0, 255, 204, 0.4)';
-      ctx.font = '7px monospace';
-      ctx.fillText('+28° SWEET SPOT (HIGH COHERENCE)', 6, yTopSweet + 8);
-      ctx.fillText('+8°', 6, yBotSweet - 3);
+    const hist = historyRef.current;
+    if (!isLive && hist.length < 2) {
+      ctx.fillStyle = 'rgba(148, 163, 184, 0.7)';
+      ctx.font = '11px monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('Waiting for live Pico GP26 telemetry — no simulated trace generated', w / 2, midY - 4);
+      ctx.textAlign = 'start';
+      return;
     }
 
-    const hist = historyRef.current;
     if (hist.length < 2) return;
 
-    // Helper: draw signal trace
     const drawTrace = (
-      getValue: (pt: typeof hist[0]) => number, 
-      color: string, 
-      lineWidth: number = 1.5,
-      scaleY: number = 1.0,
-      offsetY: number = midY
+      getVal: (pt: (typeof hist)[0]) => number,
+      color: string,
+      lw: number,
+      scaleY: number
     ) => {
       ctx.beginPath();
       ctx.strokeStyle = color;
-      ctx.lineWidth = lineWidth;
+      ctx.lineWidth = lw;
       for (let i = 0; i < hist.length; i++) {
         const x = (i / (hist.length - 1)) * w;
-        const val = getValue(hist[i]);
-        const y = offsetY - (val * scaleY);
+        const y = midY - getVal(hist[i]) * scaleY;
         if (i === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
       }
       ctx.stroke();
     };
 
-    // 1. Draw Multi-Harmonic Drive B+(t) (dim purple in background)
-    drawTrace(pt => pt.bPlus, 'rgba(168, 85, 247, 0.35)', 1.0, 0.7);
-
-    // 2. Draw Instantaneous Response (Cyan trace)
     if (model === 'modified') {
-      drawTrace(pt => pt.instant, 'rgba(6, 182, 212, 0.5)', 1.0, (h / 140));
+      drawTrace(pt => pt.instant, 'rgba(56, 189, 248, 0.65)', 1.25, h / 140);
+      drawTrace(pt => pt.memory, '#f472b6', 1.75, h / 110);
     }
-
-    // 3. Draw Memory Stick Term (Magenta trace - KEY COMPONENT!)
-    if (model === 'modified') {
-      drawTrace(pt => pt.memory, '#ff00aa', 2.0, (h / 110));
-    }
-
-    // 4. Draw Phase-Out Output Angle (Bright Green/Yellow)
-    drawTrace(pt => pt.phaseOut, '#00ff66', 2.2, (h / 125));
-
-    // Legend on canvas
-    ctx.font = '8px monospace';
-    ctx.fillStyle = '#00ff66';
-    ctx.fillText('■ PHASE-OUT Φ(t)', w - 120, 14);
-    if (model === 'modified') {
-      ctx.fillStyle = '#ff00aa';
-      ctx.fillText('■ MEMORY STICK', w - 120, 26);
-      ctx.fillStyle = '#06b6d4';
-      ctx.fillText('■ INSTANT VOLT', w - 120, 38);
-    }
-    ctx.fillStyle = 'rgba(168, 85, 247, 0.7)';
-    ctx.fillText('■ DRIVE B+(t)', w - 120, model === 'modified' ? 50 : 26);
+    drawTrace(pt => pt.phaseOut, '#2dd4bf', 2, h / 125);
   };
 
+  // Ring-down overlay SVG bounds
+  const rdChart = useMemo(() => {
+    if (ringdownRuns.length === 0) return null;
+    const maxT = Math.max(...ringdownRuns.flatMap(r => r.samples.map(s => s.tMs)), 1);
+    const maxV = Math.max(...ringdownRuns.flatMap(r => r.samples.map(s => s.v)), 0.5);
+    const minV = Math.min(...ringdownRuns.flatMap(r => r.samples.map(s => s.v)), 0);
+    const spanV = Math.max(0.1, maxV - minV);
+    return { maxT, minV, spanV };
+  }, [ringdownRuns]);
+
+  const latestHyst = hysteresisRuns[0] || null;
+  const emptyBaselineRun = ringdownRuns.find(r => r.tag === 'empty');
+
   return (
-    <div className="flex flex-col h-full bg-[#030605] text-zinc-200 font-mono text-[11px] overflow-y-auto p-4 space-y-4">
-      {/* Header Banner */}
-      <div className="flex flex-col lg:flex-row items-start lg:items-center justify-between gap-3 bg-gradient-to-r from-emerald-950/40 via-black to-zinc-950/60 p-3.5 rounded-lg border border-emerald-500/20">
+    <div className="flex flex-col h-full bg-[#07090e] text-slate-200 font-sans text-xs overflow-y-auto p-4 space-y-5">
+      {/* Header */}
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3 border-b border-slate-800">
         <div>
           <div className="flex items-center gap-2">
-            <Waves className="w-5 h-5 text-emerald-400 animate-pulse" />
-            <span className="text-sm font-black tracking-widest text-emerald-300 uppercase">
-              PHASE-OUT DYNAMICS &amp; SUBSTRATE MEMORY STICK LAB
-            </span>
+            <Waves className="w-4 h-4 text-cyan-400 shrink-0" />
+            <h2 className="text-sm font-semibold text-white tracking-tight">
+              Classical Reservoir Check &amp; Live Ring-Down Bench
+            </h2>
           </div>
-          <p className="text-[10px] text-zinc-400 mt-1 max-w-2xl leading-relaxed">
-            Physics verification comparing the <span className="text-amber-400 font-bold">Original Phase-Out equation</span> (collapsed instantly upon drive cutoff, no stick) vs the <span className="text-[#00ffcc] font-bold">Modified Phase-Out equation</span> (integrating memory term enables persistent stick state and stable [8°–28°] coherence).
+          <p className="text-[11px] text-slate-400 mt-1 max-w-2xl">
+            Hardware-only measurements on GP14 (28–105 kHz PWM) and GP26 (raw ADC). No synthetic waveforms or simulated fallback traces.
           </p>
         </div>
 
-        {/* Model Switcher Button Group */}
-        <div className="flex items-center gap-1.5 bg-black/60 p-1 rounded-lg border border-white/10 shrink-0">
-          <button
-            onClick={() => handleSwitchModel('modified')}
-            className={`px-3 py-1.5 rounded text-[9px] font-black uppercase tracking-wider transition-all flex items-center gap-1.5 ${
-              model === 'modified' 
-                ? 'bg-emerald-500/20 text-[#00ffcc] border border-emerald-500/60 shadow-[0_0_12px_rgba(0,255,204,0.3)]' 
-                : 'text-zinc-500 hover:text-zinc-300'
-            }`}
-          >
-            <Sparkles className="w-3.5 h-3.5 text-[#00ffcc]" />
-            Modified (Current Stick)
-          </button>
-          <button
-            onClick={() => handleSwitchModel('original')}
-            className={`px-3 py-1.5 rounded text-[9px] font-black uppercase tracking-wider transition-all flex items-center gap-1.5 ${
-              model === 'original' 
-                ? 'bg-amber-500/20 text-amber-300 border border-amber-500/60 shadow-[0_0_12px_rgba(245,158,11,0.3)]' 
-                : 'text-zinc-500 hover:text-zinc-300'
-            }`}
-          >
-            <RotateCcw className="w-3.5 h-3.5 text-amber-400" />
-            Original (No Stick)
-          </button>
-
+        <div className="flex items-center gap-3 shrink-0 text-[11px] font-mono tabular-nums">
+          <span className={hardwareConnected ? 'text-emerald-400' : 'text-amber-400'}>
+            {hardwareConnected ? '● Live Pico connected' : '▲ Pico offline'}
+          </span>
+          {stats.frequency > 0 && (
+            <>
+              <span className="text-slate-600" aria-hidden="true">·</span>
+              <span className="text-slate-300">{formatFreq(stats.frequency)}</span>
+            </>
+          )}
           {onOpenQiskitLab && (
             <button
               onClick={onOpenQiskitLab}
-              className="px-3 py-1.5 rounded text-[9px] font-black uppercase tracking-wider transition-all flex items-center gap-1.5 bg-cyan-950/70 hover:bg-cyan-900/90 text-[#00ffcc] border border-cyan-400/60 shadow-[0_0_12px_rgba(6,182,212,0.3)] cursor-pointer"
-              title="Open Qiskit Quantum Circuit Translation (Rx, Ry, Rz + CNOT VQE Model)"
+              className="px-3 py-1.5 rounded border border-slate-700 hover:border-cyan-500/60 text-slate-200 hover:text-cyan-300 text-[11px] font-sans whitespace-nowrap cursor-pointer transition-colors"
             >
-              <Cpu className="w-3.5 h-3.5 text-cyan-400 animate-pulse" />
-              <span>Qiskit Circuit (3-Qubit)</span>
+              Open Circuit Model
             </button>
           )}
         </div>
       </div>
 
-      {/* Primary Action Controls & Drive Cutoff Experiment */}
-      <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
-        {/* Drive Controller Button */}
-        <div className={`p-3 rounded-lg border flex flex-col justify-between transition-all ${
-          driveActive 
-            ? 'bg-emerald-950/20 border-emerald-500/30' 
-            : 'bg-red-950/30 border-red-500/40 shadow-[0_0_15px_rgba(239,68,68,0.2)]'
-        }`}>
-          <div className="flex items-center justify-between">
-            <span className="text-[9px] font-bold uppercase tracking-wider text-zinc-400">External Drive</span>
-            <span className={`text-[8px] font-bold px-1.5 py-0.5 rounded ${
-              driveActive ? 'bg-emerald-500/20 text-emerald-300' : 'bg-red-500/30 text-red-300 animate-pulse'
-            }`}>
-              {driveActive ? 'B+(t) ACTIVE' : 'DRIVE REMOVED'}
-            </span>
+      {/* SECTION 1: LIVE HARDWARE RING-DOWN & HYSTERESIS */}
+      <section className="space-y-3">
+        <div className="flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <h3 className="text-xs font-semibold text-white">
+              01. Hardware Ring-Down &amp; Hysteresis Captures
+            </h3>
+            <p className="text-[11px] text-slate-400 mt-0.5">
+              Compare Empty vessel, Oil only, and Oil + carbon to separate real jar relaxation from coil decay or thermal drift.
+            </p>
           </div>
 
-          <button
-            onClick={handleToggleDrive}
-            className={`w-full py-2 mt-2 rounded font-black text-[9px] tracking-wider uppercase flex items-center justify-center gap-2 transition-all ${
-              driveActive 
-                ? 'bg-red-600/20 hover:bg-red-600/35 border border-red-500/40 text-red-300' 
-                : 'bg-emerald-500/20 hover:bg-emerald-500/35 border border-emerald-500/50 text-emerald-300'
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={sampleTag}
+              onChange={(e) => setSampleTag(e.target.value as SampleTag)}
+              className="bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 text-[11px] text-slate-200 focus:outline-none focus:border-cyan-500"
+              aria-label="Sample label"
+            >
+              <option value="empty">Empty vessel (coil only)</option>
+              <option value="oil_only">Vessel + oil only</option>
+              <option value="oil_carbon">Vessel + oil + carbon</option>
+              <option value="custom">Custom sample</option>
+            </select>
+
+            <button
+              onClick={handleRunRingdown}
+              disabled={isWaitingRd}
+              className="px-3 py-1.5 rounded bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white text-[11px] font-medium whitespace-nowrap cursor-pointer transition-colors"
+            >
+              {isWaitingRd ? 'Sampling GP26...' : 'Run Ring-Down'}
+            </button>
+
+            <button
+              onClick={handleRunHysteresis}
+              disabled={isWaitingHyst}
+              className="px-3 py-1.5 rounded border border-slate-700 hover:border-cyan-500/60 disabled:opacity-50 text-slate-200 text-[11px] font-medium whitespace-nowrap cursor-pointer transition-colors"
+            >
+              {isWaitingHyst ? 'Sweeping PWM...' : 'Run Hysteresis Sweep'}
+            </button>
+
+            {(ringdownRuns.length > 0 || hysteresisRuns.length > 0) && (
+              <button
+                onClick={() => {
+                  setRingdownRuns([]);
+                  setHysteresisRuns([]);
+                  setTestNotice(null);
+                }}
+                className="px-2.5 py-1.5 rounded border border-slate-800 hover:border-rose-500/50 text-slate-400 hover:text-rose-300 text-[11px] flex items-center gap-1 cursor-pointer"
+                title="Clear saved hardware captures"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Clear</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {testNotice && (
+          <div
+            className={`px-3 py-2 rounded border text-[11px] flex items-center gap-2 ${
+              testNotice.kind === 'error'
+                ? 'bg-rose-950/30 border-rose-500/40 text-rose-200'
+                : testNotice.kind === 'ok'
+                ? 'bg-emerald-950/30 border-emerald-500/40 text-emerald-200'
+                : 'bg-slate-900 border-slate-700 text-slate-300'
             }`}
           >
-            <Power className="w-3.5 h-3.5" />
-            {driveActive ? 'CUT DRIVE (TEST RELAXATION)' : 'RESTORE DRIVE B+(t)'}
-          </button>
+            {testNotice.kind === 'error' ? (
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+            ) : testNotice.kind === 'ok' ? (
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+            ) : (
+              <Activity className="w-3.5 h-3.5 shrink-0" />
+            )}
+            <span>{testNotice.text}</span>
+          </div>
+        )}
 
-          <span className="text-[8px] text-zinc-500 mt-1">
-            {model === 'modified' 
-              ? 'Modified: Memory stick persists after drive cut' 
-              : 'Original: State collapses immediately'}
-          </span>
-        </div>
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+          {/* Ring-Down SVG Chart */}
+          <div className="lg:col-span-2 bg-slate-950/70 border border-slate-800 rounded p-3 space-y-2">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="font-medium text-slate-200">Post-Drive Ring-Down (Raw GP26 Voltage)</span>
+              <span className="font-mono text-slate-400 tabular-nums">
+                {ringdownRuns.length} capture{ringdownRuns.length === 1 ? '' : 's'}
+              </span>
+            </div>
 
-        {/* Live Phase-Out Angle Gauge */}
-        <div className="bg-[#080d0a] border border-white/10 p-3 rounded-lg flex flex-col justify-between">
-          <div className="flex justify-between items-center text-[9px] text-zinc-400 font-bold uppercase">
-            <span>Phase-Out Angle Φ</span>
-            <span className="text-[8px] text-[#00ffcc] font-bold">
-              CALIBRATED [8.0°, 28.0°]
-            </span>
-          </div>
-          <div className="text-2xl font-black text-white font-mono my-1 flex items-baseline gap-1">
-            <span className="text-[#00ff66]">
-              {livePhaseOut >= 0 ? '+' : ''}{livePhaseOut.toFixed(2)}°
-            </span>
-            <span className="text-[9px] text-zinc-500 font-normal">
-              (18° Center)
-            </span>
-          </div>
-          <div className="w-full bg-zinc-900 h-1.5 rounded relative overflow-hidden">
-            <div className="absolute top-0 bottom-0 w-0.5 bg-zinc-700 left-1/2 z-0" title="18.0° center nominal" />
-            <div 
-              className={`absolute top-0 bottom-0 w-2 rounded-full transition-all z-10 ${
-                livePhaseOut >= 8 && livePhaseOut <= 28
-                  ? 'bg-[#00ffcc] shadow-[0_0_8px_#00ffcc]'
-                  : 'bg-amber-400'
-              }`}
-              style={{ left: `${Math.max(0, Math.min(100, ((livePhaseOut - 8.0) / 20.0) * 100))}%` }}
-            />
-          </div>
-        </div>
-
-        {/* Memory Stick State Gauge */}
-        <div className="bg-[#080d0a] border border-white/10 p-3 rounded-lg flex flex-col justify-between">
-          <div className="flex justify-between items-center text-[9px] text-zinc-400 font-bold uppercase">
-            <span>Memory Term State</span>
-            <span className={`text-[8px] font-bold px-1.5 py-0.2 rounded ${
-              model === 'modified' ? 'bg-[#ff00aa]/20 text-[#ff00aa]' : 'bg-zinc-800 text-zinc-500'
-            }`}>
-              {model === 'modified' ? 'SLOW INTEGRATION (+0.025)' : 'NONE (0.0)'}
-            </span>
-          </div>
-          <div className="text-2xl font-black font-mono my-1">
-            <span className={model === 'modified' ? 'text-[#ff00aa]' : 'text-zinc-600'}>
-              {model === 'modified' ? `${liveMemory >= 0 ? '+' : ''}${liveMemory.toFixed(2)}` : '0.00 (NO STICK)'}
-            </span>
-          </div>
-          <div className="w-full bg-zinc-900 h-1.5 rounded relative overflow-hidden">
-            {model === 'modified' && (
-              <div 
-                className="absolute top-0 bottom-0 w-2 rounded-full bg-[#ff00aa] shadow-[0_0_8px_#ff00aa]"
-                style={{ left: `${Math.max(0, Math.min(100, 50 + (liveMemory / 80) * 50))}%` }}
-              />
+            {rdChart ? (
+              <svg viewBox="0 0 640 200" className="w-full h-48 bg-[#05070b] rounded border border-slate-800/80">
+                {[0, 0.25, 0.5, 0.75, 1].map(f => (
+                  <line
+                    key={f}
+                    x1="44"
+                    x2="624"
+                    y1={16 + f * 156}
+                    y2={16 + f * 156}
+                    stroke="rgba(148,163,184,0.12)"
+                    strokeWidth="1"
+                  />
+                ))}
+                <text x="8" y="22" fill="#94a3b8" fontSize="9" fontFamily="monospace">
+                  {(rdChart.minV + rdChart.spanV).toFixed(2)}V
+                </text>
+                <text x="8" y="174" fill="#94a3b8" fontSize="9" fontFamily="monospace">
+                  {rdChart.minV.toFixed(2)}V
+                </text>
+                <text x="44" y="191" fill="#94a3b8" fontSize="9" fontFamily="monospace">
+                  0 ms
+                </text>
+                <text x="624" y="191" textAnchor="end" fill="#94a3b8" fontSize="9" fontFamily="monospace">
+                  {rdChart.maxT.toFixed(1)} ms
+                </text>
+                {ringdownRuns.slice(0, 6).map((run, idx) => {
+                  const pts = run.samples
+                    .map(s => {
+                      const x = 44 + (s.tMs / rdChart.maxT) * 580;
+                      const y = 172 - ((s.v - rdChart.minV) / rdChart.spanV) * 156;
+                      return `${x.toFixed(1)},${y.toFixed(1)}`;
+                    })
+                    .join(' ');
+                  return (
+                    <polyline
+                      key={run.id}
+                      fill="none"
+                      stroke={TRACE_COLORS[run.tag]}
+                      strokeWidth={idx === 0 ? 2 : 1.3}
+                      strokeOpacity={idx === 0 ? 1 : 0.7}
+                      strokeDasharray={run.tag === 'empty' ? '4 3' : undefined}
+                      points={pts}
+                    />
+                  );
+                })}
+              </svg>
+            ) : (
+              <div className="h-48 rounded border border-dashed border-slate-800 bg-[#05070b] flex flex-col items-center justify-center text-center px-6">
+                <p className="text-slate-300 text-xs font-medium">No hardware ring-down captures yet</p>
+                <p className="text-slate-500 text-[11px] mt-1 max-w-md">
+                  Connect your Pico running the updated <span className="font-mono text-slate-400">code.py</span>, pick a sample label above, and click Run Ring-Down to capture raw GP26 decay after PWM cutoff.
+                </p>
+              </div>
             )}
           </div>
-        </div>
 
-        {/* Coherence Readout Gauge */}
-        <div className="bg-[#080d0a] border border-white/10 p-3 rounded-lg flex flex-col justify-between">
-          <div className="flex justify-between items-center text-[9px] text-zinc-400 font-bold uppercase">
-            <span>Coherence Metric</span>
-            <span className={`text-[8px] font-bold px-1.5 py-0.2 rounded ${
-              liveCoherence > 0.90 ? 'bg-[#00ffcc]/20 text-[#00ffcc]' : 'bg-amber-500/20 text-amber-300'
-            }`}>
-              {model === 'modified' ? 'SWEET SPOT [8°–28°]' : 'ZERO-PEAK ONLY'}
-            </span>
-          </div>
-          <div className="text-2xl font-black text-[#00ffcc] font-mono my-1">
-            {liveCoherence.toFixed(4)}
-          </div>
-          <div className="w-full bg-zinc-900 h-1.5 rounded overflow-hidden">
-            <div 
-              className="h-full bg-gradient-to-r from-emerald-500 to-[#00ffcc] transition-all"
-              style={{ width: `${Math.min(100, liveCoherence * 100)}%` }}
-            />
-          </div>
-        </div>
-      </div>
+          {/* Hysteresis SVG Plot */}
+          <div className="bg-slate-950/70 border border-slate-800 rounded p-3 space-y-2">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="font-medium text-slate-200">Amplitude Hysteresis Loop</span>
+              {latestHyst && (
+                <span className={`font-mono text-[10px] ${latestHyst.hysteresisDetected ? 'text-cyan-400' : 'text-slate-400'}`}>
+                  {latestHyst.hysteresisDetected ? 'Gap detected' : 'No clear gap'}
+                </span>
+              )}
+            </div>
 
-      {/* Real-Time Oscilloscope Canvas */}
-      <div className="bg-black border border-white/10 rounded-lg p-3 relative flex flex-col gap-2">
-        <div className="flex items-center justify-between text-[9px] font-mono">
-          <div className="flex items-center gap-2">
-            <Activity className="w-3.5 h-3.5 text-emerald-400 animate-pulse" />
-            <span className="font-bold text-white uppercase tracking-wider">
-              REAL-TIME PHASE-OUT WAVEFORM &amp; MULTI-HARMONIC DRIVE OSCILLOSCOPE
-            </span>
-          </div>
-          <div className="flex items-center gap-4 text-[8px] text-zinc-400">
-            <span>DRIVE FUNDAMENTAL: <span className="text-purple-400 font-bold">28.000 Hz</span></span>
-            <span>HARMONICS: <span className="text-purple-300">56, 84, 112 Hz</span></span>
-            <span>MODEL: <span className={model === 'modified' ? 'text-[#00ffcc] font-bold' : 'text-amber-400 font-bold'}>
-              {model.toUpperCase()}
-            </span></span>
-          </div>
-        </div>
-
-        <div className="relative w-full h-44 bg-[#010402] rounded border border-emerald-950/60 overflow-hidden">
-          <canvas 
-            ref={canvasRef} 
-            width={880} 
-            height={176} 
-            className="w-full h-full block" 
-          />
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-2 text-[8px] text-zinc-500 px-1 font-mono">
-          <div className="flex items-center gap-3">
-            <span className="flex items-center gap-1">
-              <span className="w-2 h-2 rounded bg-[#00ff66]" /> Phase-Out Φ(t)
-            </span>
-            {model === 'modified' && (
+            {latestHyst ? (
               <>
-                <span className="flex items-center gap-1">
-                  <span className="w-2 h-2 rounded bg-[#ff00aa]" /> Memory Term (0.025dt Stick)
-                </span>
-                <span className="flex items-center gap-1">
-                  <span className="w-2 h-2 rounded bg-[#06b6d4]" /> Instantaneous (42x)
-                </span>
+                <svg viewBox="0 0 280 160" className="w-full h-36 bg-[#05070b] rounded border border-slate-800/80">
+                  {(() => {
+                    const allV = [...latestHyst.up, ...latestHyst.down].map(p => p.v);
+                    const minV = Math.min(...allV, 0);
+                    const maxV = Math.max(...allV, 0.5);
+                    const span = Math.max(0.05, maxV - minV);
+                    const toPts = (arr: Array<{ dutyPct: number; v: number }>) =>
+                      arr
+                        .map(p => {
+                          const x = 32 + ((p.dutyPct - 10) / 80) * 236;
+                          const y = 138 - ((p.v - minV) / span) * 120;
+                          return `${x.toFixed(1)},${y.toFixed(1)}`;
+                        })
+                        .join(' ');
+                    return (
+                      <>
+                        <polyline fill="none" stroke="#38bdf8" strokeWidth="1.8" points={toPts(latestHyst.up)} />
+                        <polyline fill="none" stroke="#f59e0b" strokeWidth="1.6" strokeDasharray="4 3" points={toPts(latestHyst.down)} />
+                        <text x="32" y="152" fill="#94a3b8" fontSize="8" fontFamily="monospace">10% duty</text>
+                        <text x="268" y="152" textAnchor="end" fill="#94a3b8" fontSize="8" fontFamily="monospace">90% duty</text>
+                      </>
+                    );
+                  })()}
+                </svg>
+                <div className="grid grid-cols-2 gap-2 text-[10px] font-mono tabular-nums text-slate-400">
+                  <div>Max gap: <span className="text-slate-200">{latestHyst.maxGapV.toFixed(4)} V</span></div>
+                  <div>Mean gap: <span className="text-slate-200">{latestHyst.meanGapV.toFixed(4)} V</span></div>
+                  <div className="col-span-2 text-slate-500">
+                    Solid: up sweep · Dashed: down sweep ({SAMPLE_TAG_LABELS[latestHyst.tag]})
+                  </div>
+                </div>
               </>
+            ) : (
+              <div className="h-48 rounded border border-dashed border-slate-800 bg-[#05070b] flex flex-col items-center justify-center text-center px-4">
+                <p className="text-slate-300 text-xs font-medium">No sweep captured yet</p>
+                <p className="text-slate-500 text-[11px] mt-1">
+                  Sweeps coil PWM duty 10% → 90% → 10% on live hardware to test for true bistability or hysteresis.
+                </p>
+              </div>
             )}
-            <span className="flex items-center gap-1">
-              <span className="w-2 h-2 rounded bg-[#a855f7]" /> Field Drive B+(t)
-            </span>
           </div>
-          <span>
-            {model === 'modified' 
-              ? '✓ STABLE COHERENCE REGION ACTIVE: Coherence peaks between 8° and 28° Phase-Out' 
-              : '⚠ UNSTABLE: Coherence peaks only at exactly 0.0° and drops precipitously'}
-          </span>
         </div>
-      </div>
 
-      {/* Comparison Matrix: What Actually Changed */}
-      <div className="bg-[#040806] border border-white/10 rounded-lg p-3.5 space-y-3">
-        <div className="flex items-center justify-between border-b border-white/5 pb-2">
+        {/* Comparison Table of Real Captures */}
+        {ringdownRuns.length > 0 && (
+          <div className="overflow-x-auto bg-slate-950/70 border border-slate-800 rounded">
+            <table className="w-full text-left border-collapse text-[11px] font-mono tabular-nums">
+              <thead>
+                <tr className="border-b border-slate-800 text-slate-400 font-sans text-[10px] uppercase tracking-wider">
+                  <th className="py-2 px-3">Sample</th>
+                  <th className="py-2 px-3">Drive</th>
+                  <th className="py-2 px-3">Fitted tau</th>
+                  <th className="py-2 px-3">vs Empty</th>
+                  <th className="py-2 px-3">Equiv Q</th>
+                  <th className="py-2 px-3">R²</th>
+                  <th className="py-2 px-3">Tail Drift</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/70">
+                {ringdownRuns.map((run) => {
+                  const deltaTau =
+                    emptyBaselineRun && run.fit.tauMs !== null && emptyBaselineRun.fit.tauMs !== null
+                      ? run.fit.tauMs - emptyBaselineRun.fit.tauMs
+                      : null;
+                  return (
+                    <tr key={run.id}>
+                      <td className="py-2 px-3 font-sans text-slate-200">{run.label}</td>
+                      <td className="py-2 px-3 text-slate-300">{formatFreq(run.driveFreqHz)}</td>
+                      <td className="py-2 px-3 text-cyan-300">
+                        {run.fit.tauMs !== null ? `${run.fit.tauMs.toFixed(3)} ms` : '—'}
+                      </td>
+                      <td className="py-2 px-3 text-slate-300">
+                        {run.tag === 'empty'
+                          ? 'Baseline'
+                          : deltaTau !== null
+                          ? `${deltaTau >= 0 ? '+' : ''}${deltaTau.toFixed(3)} ms`
+                          : '—'}
+                      </td>
+                      <td className="py-2 px-3 text-slate-300">
+                        {run.fit.equivalentQ !== null ? formatSci(run.fit.equivalentQ, 2) : '—'}
+                      </td>
+                      <td className="py-2 px-3 text-slate-300">{run.fit.rSquared.toFixed(3)}</td>
+                      <td className={`py-2 px-3 ${run.fit.driftWarning ? 'text-amber-400' : 'text-slate-400'}`}>
+                        {run.fit.tailDriftVPerSec >= 0 ? '+' : ''}
+                        {run.fit.tailDriftVPerSec.toFixed(3)} V/s
+                        {run.fit.driftWarning ? ' ▲ Drift/low fit' : ''}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* SECTION 2: FIRST-PRINCIPLES PHYSICS CHECK */}
+      <section className="space-y-3 pt-2 border-t border-slate-800">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <Layers className="w-4 h-4 text-emerald-400" />
-            <span className="text-[10px] font-black uppercase tracking-wider text-white">
-              WHAT ACTUALLY CHANGED // ARCHITECTURAL PHYSICS COMPARISON
-            </span>
+            <Gauge className="w-4 h-4 text-amber-400 shrink-0" />
+            <h3 className="text-xs font-semibold text-white">
+              02. First-Principles Regime Check (kHz vs GHz)
+            </h3>
           </div>
-          <span className="text-[8px] text-zinc-400 font-mono">
-            Direct mathematical derivation &amp; stabilization proof
-          </span>
-        </div>
-
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse text-[9.5px]">
-            <thead>
-              <tr className="border-b border-white/10 text-zinc-400 font-bold uppercase tracking-wider">
-                <th className="py-2 px-3">Part</th>
-                <th className="py-2 px-3">Original Equation (Legacy)</th>
-                <th className="py-2 px-3">Modified Equation (Current)</th>
-                <th className="py-2 px-3">Why (Physical Mechanism)</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-white/5 font-mono">
-              {/* Voltage weight */}
-              <tr className={model === 'modified' ? 'bg-emerald-950/10' : ''}>
-                <td className="py-2 px-3 font-bold text-white">Voltage weight</td>
-                <td className="py-2 px-3 text-amber-300">× 98 (very strong)</td>
-                <td className="py-2 px-3 text-[#00ffcc] font-bold">× 42 and centered on 0.68V</td>
-                <td className="py-2 px-3 text-zinc-300">Prevents immediate dielectric saturation</td>
-              </tr>
-
-              {/* Shimmer weight */}
-              <tr className={model === 'modified' ? 'bg-emerald-950/10' : ''}>
-                <td className="py-2 px-3 font-bold text-white">Shimmer weight</td>
-                <td className="py-2 px-3 text-amber-300">−0.27 (shimmer = 30 + jitter * 45)</td>
-                <td className="py-2 px-3 text-[#00ffcc] font-bold">−0.15 (shimmer = 22 + jitter * 38)</td>
-                <td className="py-2 px-3 text-zinc-300">Less destructive micro-jitter degradation</td>
-              </tr>
-
-              {/* Memory term - THE KEY! */}
-              <tr className="bg-pink-950/20 border-l-2 border-pink-500">
-                <td className="py-2.5 px-3 font-bold text-pink-300 flex items-center gap-1.5">
-                  <Sparkles className="w-3 h-3 text-pink-400 animate-spin" />
-                  Memory term (KEY)
-                </td>
-                <td className="py-2.5 px-3 text-amber-300">none (zero memory integration)</td>
-                <td className="py-2.5 px-3 text-pink-400 font-black">
-                  += 0.025 * (instant - memory) [soft bounds: restore -25..+35, clamped -32..38]
-                </td>
-                <td className="py-2.5 px-3 text-white font-semibold">
-                  Allows the stick to persist after external drive is removed
-                </td>
-              </tr>
-
-              {/* Oscillation */}
-              <tr className={model === 'modified' ? 'bg-emerald-950/10' : ''}>
-                <td className="py-2 px-3 font-bold text-white">Oscillation</td>
-                <td className="py-2 px-3 text-amber-300">35 Hz, amplitude 15</td>
-                <td className="py-2 px-3 text-[#00ffcc] font-bold">28 Hz, amplitude 6</td>
-                <td className="py-2 px-3 text-zinc-300">Matches the multi-harmonic drive fundamental (28 kHz subcarrier)</td>
-              </tr>
-
-              {/* Coherence shape */}
-              <tr className={model === 'modified' ? 'bg-emerald-950/10' : ''}>
-                <td className="py-2 px-3 font-bold text-white">Coherence shape</td>
-                <td className="py-2 px-3 text-amber-300">peaks only at 0 (0.95 - |phase_out| / 95)</td>
-                <td className="py-2 px-3 text-[#00ffcc] font-bold">peaks in a moderate band (8°–28°)</td>
-                <td className="py-2 px-3 text-zinc-300">Creates a stable high-coherence operating region</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-
-        {/* Explanatory Callout Banner */}
-        <div className="p-3 bg-zinc-900/50 border border-emerald-500/20 rounded text-[9px] leading-relaxed text-zinc-300 flex items-start gap-2.5">
-          <HelpCircle className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-          <div>
-            <strong className="text-white uppercase tracking-wider block mb-1">
-              THE SINGLE MOST IMPORTANT ADDITION:
-            </strong>
-            The <span className="text-pink-400 font-bold">memory term</span> is what keeps the substrate state alive after the external drive is removed. Under the legacy equation, without a slow-integrating state variable, turning off the drive causes immediate decoherence and phase zeroing. The slow integration rate (<code className="text-[#00ffcc]">0.025 dt</code>) acts as a physical charge reservoir, locking the nodal vector into persistent resonance.
-          </div>
-        </div>
-      </div>
-
-      {/* Multi-Harmonic Drive Formula Box */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-        <div className="bg-black/60 border border-purple-500/20 rounded-lg p-3 space-y-2">
-          <span className="text-[9px] font-black uppercase text-purple-400 tracking-wider">
-            MULTI-HARMONIC FIELD DRIVE EQUATION B+(t)
-          </span>
-          <div className="p-2.5 bg-purple-950/20 border border-purple-500/30 rounded font-mono text-[10px] text-purple-200">
-            B+(t) = π² × B₀ × [sin(2π·28·t) + sin(2π·56·t) + sin(2π·84·t) + sin(2π·112·t)]
-          </div>
-          <p className="text-[8px] text-zinc-400 leading-normal">
-            Driven by 4 phase-coherent harmonics (28 Hz fundamental + 56, 84, 112 Hz harmonics) scaled by π² and carrier bias B₀.
-          </p>
-        </div>
-
-        <div className="bg-black/60 border border-cyan-500/20 rounded-lg p-3 space-y-2">
-          <div className="flex items-center justify-between">
-            <span className="text-[9px] font-black uppercase text-cyan-400 tracking-wider">
-              ONLINE ATTESTED NODES SIGNATURE
-            </span>
+          <div className="flex items-center gap-1.5">
             <button
-              onClick={onOpenAttestation}
-              className="text-[8px] font-mono text-[#00ffcc] hover:underline"
+              onClick={() => {
+                setCheckFreqHz(28000);
+                setCheckTauMs(1.0);
+                setCheckTempK(300);
+              }}
+              className={`px-2.5 py-1 rounded text-[11px] border cursor-pointer whitespace-nowrap ${
+                checkFreqHz === 28000
+                  ? 'border-cyan-500/70 bg-cyan-950/50 text-cyan-200'
+                  : 'border-slate-700 text-slate-400 hover:text-slate-200'
+              }`}
             >
-              OPEN MATRIX →
+              28 kHz (Pico coil)
+            </button>
+            <button
+              onClick={() => {
+                setCheckFreqHz(105000);
+                setCheckTauMs(1.0);
+                setCheckTempK(300);
+              }}
+              className={`px-2.5 py-1 rounded text-[11px] border cursor-pointer whitespace-nowrap ${
+                checkFreqHz === 105000
+                  ? 'border-cyan-500/70 bg-cyan-950/50 text-cyan-200'
+                  : 'border-slate-700 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              105 kHz (Max coil)
+            </button>
+            <button
+              onClick={() => {
+                setCheckFreqHz(28e9);
+                setCheckTauMs(1.0);
+                setCheckTempK(300);
+              }}
+              className={`px-2.5 py-1 rounded text-[11px] border cursor-pointer whitespace-nowrap ${
+                checkFreqHz === 28e9
+                  ? 'border-amber-500/70 bg-amber-950/40 text-amber-200'
+                  : 'border-slate-700 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              28 GHz (Critique check)
             </button>
           </div>
-          <div className="p-2.5 bg-cyan-950/20 border border-cyan-500/30 rounded flex items-center justify-between font-mono text-[10px]">
-            <div className="flex items-center gap-2">
-              <ShieldCheck className="w-4 h-4 text-cyan-400" />
-              <span className="text-white font-bold">{stats.nodesOnline ?? 4} NODES ONLINE</span>
-            </div>
-            <span className="text-[8px] text-[#00ffcc] bg-cyan-500/10 px-2 py-0.5 rounded border border-cyan-500/30">
-              SIG: ATTESTED
-            </span>
-          </div>
-          <p className="text-[8px] text-zinc-400 leading-normal">
-            Physical Unclonable Substrate Attestation: Only nodes possessing the verified dielectric resonance signature are recognized in the mesh.
-          </p>
         </div>
-      </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          <label className="bg-slate-950/70 border border-slate-800 rounded p-2.5 space-y-1">
+            <span className="text-[10px] uppercase tracking-wider text-slate-400">Frequency (Hz)</span>
+            <input
+              type="number"
+              value={checkFreqHz}
+              min={1}
+              onChange={(e) => setCheckFreqHz(Math.max(1, Number(e.target.value) || 1))}
+              className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs font-mono tabular-nums text-white"
+            />
+          </label>
+          <label className="bg-slate-950/70 border border-slate-800 rounded p-2.5 space-y-1">
+            <span className="text-[10px] uppercase tracking-wider text-slate-400">Target Lifetime tau (ms)</span>
+            <input
+              type="number"
+              value={checkTauMs}
+              min={0.0001}
+              step={0.1}
+              onChange={(e) => setCheckTauMs(Math.max(0.0001, Number(e.target.value) || 0.1))}
+              className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs font-mono tabular-nums text-white"
+            />
+          </label>
+          <label className="bg-slate-950/70 border border-slate-800 rounded p-2.5 space-y-1">
+            <span className="text-[10px] uppercase tracking-wider text-slate-400">Temperature (K)</span>
+            <input
+              type="number"
+              value={checkTempK}
+              min={0.01}
+              step={10}
+              onChange={(e) => setCheckTempK(Math.max(0.01, Number(e.target.value) || 300))}
+              className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs font-mono tabular-nums text-white"
+            />
+          </label>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 font-mono tabular-nums">
+          <div className="bg-slate-950/70 border border-slate-800 rounded p-3">
+            <div className="text-[10px] font-sans uppercase tracking-wider text-slate-400">Thermal Ratio kT / (hf)</div>
+            <div className="text-xl font-semibold text-white mt-1">{formatSci(physicsCheck.thermalRatio, 2)}</div>
+            <div className="text-[11px] font-sans text-slate-400 mt-1">{physicsCheck.regimeLabel}</div>
+          </div>
+
+          <div className="bg-slate-950/70 border border-slate-800 rounded p-3">
+            <div className="text-[10px] font-sans uppercase tracking-wider text-slate-400">Required Q = 2pi f tau</div>
+            <div
+              className={`text-xl font-semibold mt-1 ${
+                physicsCheck.qSeverity === 'extreme'
+                  ? 'text-rose-400'
+                  : physicsCheck.qSeverity === 'challenging'
+                  ? 'text-amber-400'
+                  : 'text-emerald-400'
+              }`}
+            >
+              {formatSci(physicsCheck.requiredQ, 2)}
+            </div>
+            <div className="text-[11px] font-sans text-slate-400 mt-1">
+              {formatSci(physicsCheck.cyclesInTau, 1)} cycles in {checkTauMs} ms
+            </div>
+          </div>
+
+          <div className="bg-slate-950/70 border border-slate-800 rounded p-3">
+            <div className="text-[10px] font-sans uppercase tracking-wider text-slate-400">Assessment</div>
+            <p className="text-[11px] font-sans text-slate-300 mt-1 leading-relaxed">
+              {physicsCheck.qBenchmarkComparison}
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 text-[10px] text-slate-400">
+          {Q_BENCHMARKS.map((b) => (
+            <div key={b.label} className="bg-slate-950/50 border border-slate-800/70 rounded px-2.5 py-2">
+              <div className="text-slate-300">{b.label}</div>
+              <div className="font-mono text-slate-400 mt-0.5 tabular-nums">Q ~ {b.range}</div>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* SECTION 3: SOFTWARE LEAKY INTEGRATOR (REAL dt) */}
+      <section className="space-y-3 pt-2 border-t border-slate-800">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Layers className="w-4 h-4 text-slate-400 shrink-0" />
+            <div>
+              <h3 className="text-xs font-semibold text-white">
+                03. Software Signal Filter (Real Elapsed dt)
+              </h3>
+              <p className="text-[11px] text-slate-400">
+                Classical software smoothing applied to incoming GP26 readings (tau = 40 ms drive-on, 250 ms drive-off). Not physical jar memory.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1 p-0.5 bg-slate-900 rounded border border-slate-800">
+              <button
+                onClick={() => handleSwitchModel('modified')}
+                className={`px-2.5 py-1 rounded text-[11px] cursor-pointer whitespace-nowrap ${
+                  model === 'modified' ? 'bg-slate-800 text-cyan-300' : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                With Integrator
+              </button>
+              <button
+                onClick={() => handleSwitchModel('original')}
+                className={`px-2.5 py-1 rounded text-[11px] cursor-pointer whitespace-nowrap ${
+                  model === 'original' ? 'bg-slate-800 text-amber-300' : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <RotateCcw className="w-3 h-3 inline mr-1" />
+                No Integrator
+              </button>
+            </div>
+
+            <button
+              onClick={() => setDriveActive(prev => !prev)}
+              className={`px-2.5 py-1.5 rounded border text-[11px] flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                driveActive
+                  ? 'border-slate-700 text-slate-200 hover:border-rose-500/50'
+                  : 'border-rose-500/50 bg-rose-950/30 text-rose-200'
+              }`}
+            >
+              <Power className="w-3.5 h-3.5" />
+              {driveActive ? 'Gate Input Off' : 'Gate Input On'}
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 font-mono tabular-nums">
+          <div className="bg-slate-950/70 border border-slate-800 rounded p-2.5">
+            <div className="text-[10px] font-sans uppercase text-slate-400">Filtered Phase-Out</div>
+            <div className="text-lg text-cyan-300 font-semibold mt-0.5">
+              {hardwareConnected ? `${livePhaseOut.toFixed(2)} deg` : '—'}
+            </div>
+          </div>
+          <div className="bg-slate-950/70 border border-slate-800 rounded p-2.5">
+            <div className="text-[10px] font-sans uppercase text-slate-400">Software Integrator State</div>
+            <div className="text-lg text-pink-300 font-semibold mt-0.5">
+              {model === 'modified' ? `${liveMemory >= 0 ? '+' : ''}${liveMemory.toFixed(2)}` : '0.00 (off)'}
+            </div>
+          </div>
+          <div className="bg-slate-950/70 border border-slate-800 rounded p-2.5">
+            <div className="text-[10px] font-sans uppercase text-slate-400">Raw GP26 Voltage</div>
+            <div className="text-lg text-white font-semibold mt-0.5">
+              {hardwareConnected ? `${(stats.vNodal || 0).toFixed(4)} V` : 'Offline'}
+            </div>
+          </div>
+        </div>
+
+        <div className="bg-[#05070b] border border-slate-800 rounded p-2">
+          <canvas ref={canvasRef} width={880} height={144} className="w-full h-36 block" />
+          <div className="flex flex-wrap items-center justify-between text-[10px] text-slate-500 px-1 pt-1 font-mono">
+            <span>Teal: Phase-Out · Pink: Integrator (tau = 40 ms) · Blue: Instant input</span>
+            <span>B+(t) is display-only software reference; not sent to GP14 coil</span>
+          </div>
+        </div>
+      </section>
     </div>
   );
 }
